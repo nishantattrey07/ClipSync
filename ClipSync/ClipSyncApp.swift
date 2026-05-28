@@ -40,25 +40,30 @@ class AppDependencies {
     init() {
         syncEngine.onLocalItemCopied = { [weak self] localItem in
             guard let self = self else { return }
-            let context = ModelContext(self.modelContainer)
-            context.insert(localItem)
-            do {
-                try context.save()
-            } catch {
-                print("SwiftData save failed: \(error)")
-            }
-            
-            // Limit to 100 items
-            let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [SortDescriptor(\.timestamp, order: .forward)])
-            if let items = try? context.fetch(descriptor), items.count > 100 {
-                let itemsToDelete = items.prefix(items.count - 100)
-                for item in itemsToDelete {
-                    context.delete(item)
-                }
+            Task { @MainActor in
+                let context = self.modelContainer.mainContext
+                context.insert(localItem)
                 do {
                     try context.save()
                 } catch {
-                    print("SwiftData save failed after cleanup: \(error)")
+                    print("SwiftData save failed: \(error)")
+                }
+                
+                // Limit to 100 items (excluding bookmarks)
+                let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [SortDescriptor(\.timestamp, order: .forward)])
+                if let items = try? context.fetch(descriptor) {
+                    let unbookmarkedItems = items.filter { !$0.isBookmarked }
+                    if unbookmarkedItems.count > 100 {
+                        let itemsToDelete = unbookmarkedItems.prefix(unbookmarkedItems.count - 100)
+                        for item in itemsToDelete {
+                            context.delete(item)
+                        }
+                        do {
+                            try context.save()
+                        } catch {
+                            print("SwiftData save failed after cleanup: \(error)")
+                        }
+                    }
                 }
             }
         }
@@ -76,7 +81,7 @@ struct ClipSyncApp: App {
                 .modelContainer(AppDependencies.shared.modelContainer)
                 .onChange(of: AppDependencies.shared.appState.state) { _, newState in
                     if newState == .configured {
-                        AppDependencies.shared.syncEngine.start()
+                        AppDependencies.shared.syncEngine.startRemoteSync()
                     } else if newState == .unconfigured {
                         AppDependencies.shared.syncEngine.stop()
                     }

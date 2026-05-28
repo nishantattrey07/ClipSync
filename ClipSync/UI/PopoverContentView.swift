@@ -47,9 +47,25 @@ public struct PopoverContentView: View {
                             PopoverRowView(item: item, syncEngine: syncEngine)
                         }
                     } else if selectedTab == .shared {
-                        let sharedItems = localItems.filter { showLocalItemsInShared ? true : !$0.isFromThisDevice }
-                        ForEach(sharedItems) { item in
-                            PopoverRowView(item: item, syncEngine: syncEngine)
+                        if !appState.isConnected {
+                            VStack(spacing: 16) {
+                                Spacer().frame(height: 50)
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 40))
+                                    .foregroundColor(.orange)
+                                Text("App is not configured or lost Keychain access.")
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal)
+                                Button("Open Settings to Reconfigure") {
+                                    NSApp.sendAction(#selector(AppDelegate.openSettings), to: nil, from: nil)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        } else {
+                            let sharedItems = localItems.filter { showLocalItemsInShared ? true : !$0.isFromThisDevice }
+                            ForEach(sharedItems) { item in
+                                PopoverRowView(item: item, syncEngine: syncEngine)
+                            }
                         }
                     } else if selectedTab == .bookmark {
                         ForEach(localItems.filter { $0.isBookmarked }) { item in
@@ -139,6 +155,18 @@ struct PopoverRowView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    
+                    // Delete Button
+                    Button(action: {
+                        modelContext.delete(item)
+                        try? modelContext.save()
+                    }) {
+                        Image(systemName: "trash")
+                            .foregroundColor(.red)
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 4)
                 }
             }
         }

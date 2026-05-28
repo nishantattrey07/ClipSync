@@ -21,21 +21,26 @@ public final class AppState: ObservableObject {
     }
     
     public func checkConfiguration() {
-        if let _ = KeychainHelper.shared.supabaseURL,
-           let _ = KeychainHelper.shared.publishableKey,
+        print("[AppState] checkConfiguration() called")
+        if let url = KeychainHelper.shared.supabaseURL,
+           let key = KeychainHelper.shared.publishableKey,
            let secret = KeychainHelper.shared.clipboardSecret {
             
+            print("[AppState] Keychain credentials found. Validating...")
             do {
                 try SupabaseManager.shared.initialize()
                 let keys = try KeyDerivation.deriveKeys(from: secret)
                 self.derivedKeys = keys
                 self.state = .configured
                 self.isConnected = true
+                print("[AppState] Successfully configured and connected.")
             } catch {
+                print("[AppState] Error during initialization: \(error.localizedDescription)")
                 self.state = .error("Failed to initialize on launch")
                 self.isConnected = false
             }
         } else {
+            print("[AppState] Keychain credentials missing. URL: \(KeychainHelper.shared.supabaseURL != nil), Key: \(KeychainHelper.shared.publishableKey != nil), Secret: \(KeychainHelper.shared.clipboardSecret != nil)")
             self.state = .unconfigured
             self.isConnected = false
         }

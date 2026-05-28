@@ -1,11 +1,13 @@
 import Cocoa
 import SwiftUI
 import SwiftData
+import Combine
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var popover: NSPopover!
     var settingsWindow: NSWindow?
+    private var cancellables = Set<AnyCancellable>()
     
     // Core Data / SwiftData container passed from App
     var modelContainer: ModelContainer?
@@ -24,10 +26,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.popover?.performClose(nil)
         }
         
-        // Start sync engine if already configured
-        if AppDependencies.shared.appState.state == .configured {
-            AppDependencies.shared.syncEngine.start()
-        }
+        // Start local monitoring unconditionally
+        AppDependencies.shared.syncEngine.startLocalMonitoring()
+        
+        // Observe AppState to start remote sync once configured
+        AppDependencies.shared.appState.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] newState in
+                if newState == .configured {
+                    AppDependencies.shared.syncEngine.startRemoteSync()
+                } else if newState == .unconfigured {
+                    AppDependencies.shared.syncEngine.stop()
+                }
+            }
+            .store(in: &cancellables)
         
         // Create the status item
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

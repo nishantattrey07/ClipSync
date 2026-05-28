@@ -39,14 +39,19 @@ public final class SyncEngine: ObservableObject {
         }
     }
     
-    public func start() {
+    public func startLocalMonitoring() {
+        print("[SyncEngine] startLocalMonitoring called")
+        clipboardMonitor.startMonitoring()
+    }
+    
+    public func startRemoteSync() {
+        print("[SyncEngine] startRemoteSync called")
         guard !isRunning else { return } // Idempotent start
         isRunning = true
         
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
         let channelIdStr = derivedKeys.channelId
         
-        clipboardMonitor.startMonitoring()
         Task {
             do {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
@@ -100,45 +105,39 @@ public final class SyncEngine: ObservableObject {
     }
     
     public func stop() {
+        print("[SyncEngine] stop called")
         isRunning = false
-        clipboardMonitor.stopMonitoring()
+        // We explicitly DO NOT stop clipboardMonitor here, because local monitoring should run permanently.
         Task {
             await realtimeManager.unsubscribe()
         }
     }
     
     private func handleClipboardChange(_ content: ClipboardContent) {
+        print("[SyncEngine] handleClipboardChange called")
         debounceTask?.cancel()
         debounceTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000) // 300ms debounce
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { 
+                print("[SyncEngine] debounceTask cancelled")
+                return 
+            }
             
+            print("[SyncEngine] Proceeding to processOutbound")
             await processOutbound(content)
         }
     }
     
     private func processOutbound(_ content: ClipboardContent) async {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        print("[SyncEngine] processOutbound started")
         
         guard ContentProcessor.isWithinSizeLimit(content) else {
+            print("[SyncEngine] Content too large")
             syncStatus = .error("Content too large to sync")
             return
         }
         
-        guard let canonicalBytes = ContentProcessor.canonicalBytes(for: content) else { return }
-        
-        let contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
-        
-        if let suppress = suppressUntil, suppress > Date() {
-            return
-        }
-        
-        if contentHash == lastOutboundHash || contentHash == lastInboundHash {
-            return
-        }
-        
-        lastOutboundHash = contentHash
-        
+        // 1. Unconditionally create and save the local item
         let itemId = UUID()
         self.activeItemId = itemId
         let deviceId = Preferences.shared.deviceId
@@ -175,12 +174,44 @@ public final class SyncEngine: ObservableObject {
             mimeType: mimeType
         )
         
-        // Pass to the app to save to SwiftData
+        // Pass to the app to save to SwiftData (unencrypted local DB)
         await MainActor.run {
             self.onLocalItemCopied?(localItem)
         }
-            
-        // HistoryItem update is handled by SwiftData/PopoverContentView now, we don't need to append to appState.history here.
+        
+        // 2. Stop here if we are entirely offline or unconfigured
+        guard let derivedKeys = AppState.shared.derivedKeys else { 
+            print("[SyncEngine] Missing derivedKeys, skipping remote sync")
+            return 
+        }
+        
+        guard let canonicalBytes = ContentProcessor.canonicalBytes(for: content) else { 
+            print("[SyncEngine] canonicalBytes is nil")
+            return 
+        }
+        
+        let contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
+        print("[SyncEngine] contentHash: \(contentHash)")
+        
+        if let suppress = suppressUntil, suppress > Date() {
+            print("[SyncEngine] suppressed until \(suppress)")
+            return
+        }
+        
+        if contentHash == lastOutboundHash {
+            print("[SyncEngine] ignored: same as lastOutboundHash")
+            return
+        }
+        if contentHash == lastInboundHash {
+            print("[SyncEngine] ignored: same as lastInboundHash")
+            return
+        }
+        
+        print("[SyncEngine] Updating lastOutboundHash")
+        lastOutboundHash = contentHash
+        
+        // At this point we can sync manually because it's a new unique item
+        self.syncItemManually(localItem)
     }
     
     public func syncItemManually(_ localItem: LocalClipboardItem) {

@@ -39,7 +39,7 @@ public struct StatusIndicator: View {
                             syncEngine.syncStatus = .idle
                             appState.checkConfiguration()
                             if appState.isConnected {
-                                syncEngine.start()
+                                syncEngine.startRemoteSync()
                             }
                         }
                     }

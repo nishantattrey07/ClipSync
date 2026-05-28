@@ -9,7 +9,7 @@ public enum ClipboardContent {
 
 public final class ClipboardMonitor: ObservableObject {
     @Published public var lastChangeCount: Int = 0
-    private var timer: Timer?
+    private var monitorTask: Task<Void, Never>?
     public var onClipboardChanged: ((ClipboardContent) -> Void)?
     
     private let pasteboard = NSPasteboard.general
@@ -17,26 +17,38 @@ public final class ClipboardMonitor: ObservableObject {
     public init() {}
     
     public func startMonitoring(interval: TimeInterval = 1.0) {
-        guard timer == nil else { return } // Idempotent start
+        guard monitorTask == nil else { return } // Idempotent start
         
         lastChangeCount = pasteboard.changeCount
         
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.checkForChanges()
+        monitorTask = Task { [weak self] in
+            print("[ClipboardMonitor] Task loop started. Initial changeCount: \(self?.lastChangeCount ?? 0)")
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                await MainActor.run {
+                    self?.checkForChanges()
+                }
+            }
+            print("[ClipboardMonitor] Task loop cancelled")
         }
     }
     
     public func stopMonitoring() {
-        timer?.invalidate()
-        timer = nil
+        monitorTask?.cancel()
+        monitorTask = nil
     }
     
     private func checkForChanges() {
-        guard pasteboard.changeCount != lastChangeCount else { return }
-        lastChangeCount = pasteboard.changeCount
+        let currentCount = pasteboard.changeCount
+        guard currentCount != lastChangeCount else { return }
+        print("[ClipboardMonitor] Change detected! Old: \(lastChangeCount), New: \(currentCount)")
+        lastChangeCount = currentCount
         
         if let content = readClipboard() {
+            print("[ClipboardMonitor] Successfully read content")
             onClipboardChanged?(content)
+        } else {
+            print("[ClipboardMonitor] readClipboard returned nil or unsupported")
         }
     }
     

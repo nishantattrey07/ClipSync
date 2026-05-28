@@ -68,12 +68,16 @@ public final class KeychainHelper {
 
     private var credentials: AppCredentials {
         get {
-            guard let jsonString = try? load(key: "appCredentials"),
-                  let data = jsonString.data(using: .utf8),
-                  let creds = try? JSONDecoder().decode(AppCredentials.self, from: data) else {
-                return AppCredentials()
+            do {
+                if let jsonString = try load(key: "appCredentials") {
+                    if let data = jsonString.data(using: .utf8) {
+                        return try JSONDecoder().decode(AppCredentials.self, from: data)
+                    }
+                }
+            } catch {
+                print("[KeychainHelper] Error loading appCredentials: \(error)")
             }
-            return creds
+            return AppCredentials()
         }
         set {
             if let data = try? JSONEncoder().encode(newValue),

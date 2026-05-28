@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import SwiftData
 
 @MainActor
 public final class SyncEngine: ObservableObject {
@@ -16,16 +17,24 @@ public final class SyncEngine: ObservableObject {
     @Published public var activeItemId: UUID?
     
     public var onLocalItemCopied: ((LocalClipboardItem) -> Void)?
+    public var modelContext: SwiftData.ModelContext?
     
     private let clipboardMonitor = ClipboardMonitor()
     private let realtimeManager = RealtimeManager()
     private let catchUpManager = CatchUpManager()
     
-    private var lastOutboundHash: String?
-    private var lastInboundHash: String?
+    private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     private var suppressUntil: Date?
     private var debounceTask: Task<Void, Never>?
     private var isRunning = false
+    
+    struct UploadSnapshot {
+        let id: UUID
+        let kind: String
+        let sourceDevice: String
+        let rawData: Data
+        let mimeType: String?
+    }
     
     public init() {
         clipboardMonitor.onClipboardChanged = { [weak self] content in
@@ -87,15 +96,14 @@ public final class SyncEngine: ObservableObject {
                         sourceDevice: item.deviceId,
                         timestamp: item.createdAt,
                         isFromThisDevice: false,
-                        isSynced: true,
+                        syncState: "synced",
                         isBookmarked: false,
                         rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
                         mimeType: item.metadata
                     )
                     
-                    await MainActor.run {
-                        self.onLocalItemCopied?(incomingItem)
-                    }
+                    // Already on @MainActor — call directly
+                    self.onLocalItemCopied?(incomingItem)
                 }
                 
             } catch {
@@ -108,6 +116,12 @@ public final class SyncEngine: ObservableObject {
         print("[SyncEngine] stop called")
         isRunning = false
         // We explicitly DO NOT stop clipboardMonitor here, because local monitoring should run permanently.
+        
+        for task in uploadTasks.values {
+            task.cancel()
+        }
+        uploadTasks.removeAll()
+        
         Task {
             await realtimeManager.unsubscribe()
         }
@@ -147,18 +161,29 @@ public final class SyncEngine: ObservableObject {
         var rawData: Data? = nil
         var mimeType: String? = nil
         
+        var thumbnailData: Data? = nil
+        
         switch content {
         case .text(let text):
             kindStr = "text"
             previewStr = text.count > 100 ? String(text.prefix(100)) + "..." : text
             rawData = text.data(using: .utf8)
-        case .image(let data, let mime):
+        case .image(let data, let mime, let thumb):
             kindStr = "image"
             previewStr = "Copied Image"
             rawData = data
             mimeType = mime
+            thumbnailData = thumb
         case .unsupported:
             return
+        }
+        
+        let contentHash: String?
+        if let derivedKeys = AppState.shared.derivedKeys,
+           let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
+            contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
+        } else {
+            contentHash = nil
         }
         
         let localItem = LocalClipboardItem(
@@ -168,99 +193,107 @@ public final class SyncEngine: ObservableObject {
             sourceDevice: deviceId,
             timestamp: Date(),
             isFromThisDevice: true,
-            isSynced: false,
+            syncState: "local",
+            contentHash: contentHash,
             isBookmarked: false,
             rawData: rawData,
+            thumbnailData: thumbnailData,
             mimeType: mimeType
         )
         
         // Pass to the app to save to SwiftData (unencrypted local DB)
-        await MainActor.run {
-            self.onLocalItemCopied?(localItem)
+        // Already on @MainActor — call directly
+        self.onLocalItemCopied?(localItem)
+        
+        // At this point we sync manually only if autoSyncEnabled is true
+        if Preferences.shared.autoSyncEnabled {
+            self.syncItemManually(itemId: localItem.id)
         }
-        
-        // 2. Stop here if we are entirely offline or unconfigured
-        guard let derivedKeys = AppState.shared.derivedKeys else { 
-            print("[SyncEngine] Missing derivedKeys, skipping remote sync")
-            return 
-        }
-        
-        guard let canonicalBytes = ContentProcessor.canonicalBytes(for: content) else { 
-            print("[SyncEngine] canonicalBytes is nil")
-            return 
-        }
-        
-        let contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
-        print("[SyncEngine] contentHash: \(contentHash)")
-        
-        if let suppress = suppressUntil, suppress > Date() {
-            print("[SyncEngine] suppressed until \(suppress)")
-            return
-        }
-        
-        if contentHash == lastOutboundHash {
-            print("[SyncEngine] ignored: same as lastOutboundHash")
-            return
-        }
-        if contentHash == lastInboundHash {
-            print("[SyncEngine] ignored: same as lastInboundHash")
-            return
-        }
-        
-        print("[SyncEngine] Updating lastOutboundHash")
-        lastOutboundHash = contentHash
-        
-        // At this point we can sync manually because it's a new unique item
-        self.syncItemManually(localItem)
     }
     
-    public func syncItemManually(_ localItem: LocalClipboardItem) {
+    public func cancelSync(itemId: UUID) {
+        if let task = uploadTasks[itemId] {
+            task.cancel()
+            uploadTasks[itemId] = nil
+        }
+    }
+    
+    public func syncItemManually(itemId: UUID) {
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
-        guard let rawData = localItem.rawData else { return }
+        guard let context = modelContext else { return }
+        
+        let fetchDesc = FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
+        guard let item = try? context.fetch(fetchDesc).first else { return }
+        guard let rawData = item.rawData else { return }
+        
+        item.syncState = "syncing"
+        item.syncError = nil
+        try? context.save()
         
         syncStatus = .sending
-        Task {
+        
+        let snapshot = UploadSnapshot(
+            id: item.id,
+            kind: item.kind,
+            sourceDevice: item.sourceDevice,
+            rawData: rawData,
+            mimeType: item.mimeType
+        )
+        
+        let channelId = derivedKeys.channelId
+        let encryptionKey = derivedKeys.encryptionKey
+        
+        let task = Task {
             do {
-                let channelId = derivedKeys.channelId
-                
-                if localItem.kind == "text" {
-                    let encryptedData = try Encryption.encrypt(rawData, using: derivedKeys.encryptionKey)
+                if snapshot.kind == "text" {
+                    let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
                     let ciphertext = encryptedData.base64EncodedString()
                     
                     try await ClipboardRepository.shared.insertClipboardItem(
-                        id: localItem.id,
+                        id: snapshot.id,
                         channelId: channelId,
-                        deviceId: localItem.sourceDevice,
+                        deviceId: snapshot.sourceDevice,
                         kind: "text",
                         ciphertext: ciphertext,
                         imageUrl: nil,
                         metadata: nil
                     )
-                } else if localItem.kind == "image" {
-                    let encryptedData = try Encryption.encrypt(rawData, using: derivedKeys.encryptionKey)
-                    let storagePath = try await ClipboardRepository.shared.uploadImage(id: localItem.id, data: encryptedData)
+                } else if snapshot.kind == "image" {
+                    let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
+                    let storagePath = try await ClipboardRepository.shared.uploadImage(id: snapshot.id, data: encryptedData)
                     
                     try await ClipboardRepository.shared.insertClipboardItem(
-                        id: localItem.id,
+                        id: snapshot.id,
                         channelId: channelId,
-                        deviceId: localItem.sourceDevice,
+                        deviceId: snapshot.sourceDevice,
                         kind: "image",
                         ciphertext: nil,
                         imageUrl: storagePath,
-                        metadata: localItem.mimeType
+                        metadata: snapshot.mimeType
                     )
                 }
                 
-                await MainActor.run {
-                    localItem.isSynced = true
-                    self.syncStatus = .idle
+                // Already on @MainActor — no need for MainActor.run
+                if let freshItem = try? context.fetch(fetchDesc).first {
+                    freshItem.syncState = "synced"
+                    freshItem.syncedAt = Date()
+                    try? context.save()
                 }
+                self.syncStatus = .idle
+                self.uploadTasks[itemId] = nil
             } catch {
-                await MainActor.run {
-                    self.syncStatus = .error(error.localizedDescription)
+                if Task.isCancelled { return }
+                // Already on @MainActor — no need for MainActor.run
+                if let freshItem = try? context.fetch(fetchDesc).first {
+                    freshItem.syncState = "failed"
+                    freshItem.syncError = error.localizedDescription
+                    try? context.save()
                 }
+                self.syncStatus = .error(error.localizedDescription)
+                self.uploadTasks[itemId] = nil
             }
         }
+        uploadTasks[itemId] = task
     }
     
     private func handleIncomingItem(_ item: ClipboardItemRecord) async {
@@ -277,6 +310,8 @@ public final class SyncEngine: ObservableObject {
             var rawData: Data? = nil
             var rawText: String? = nil
             
+            var thumbnailData: Data? = nil
+            
             if item.kind == "text", let ciphertext = item.ciphertext {
                 guard let encryptedData = Data(base64Encoded: ciphertext) else { throw NSError(domain: "", code: 0) }
                 let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
@@ -284,17 +319,6 @@ public final class SyncEngine: ObservableObject {
                 
                 previewStr = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
                 rawText = decryptedText
-                
-                let content = ClipboardContent.text(decryptedText)
-                
-                if let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
-                    let hash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
-                    if hash == lastOutboundHash {
-                        syncStatus = .idle
-                        return
-                    }
-                    lastInboundHash = hash
-                }
                 
                 // Intentionally NOT writing to clipboard automatically
                 
@@ -304,16 +328,7 @@ public final class SyncEngine: ObservableObject {
                 let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
                 
                 rawData = decryptedData
-                let content = ClipboardContent.image(data: decryptedData, mimeType: item.metadata ?? "image/jpeg")
-                
-                if let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
-                    let hash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
-                    if hash == lastOutboundHash {
-                        syncStatus = .idle
-                        return
-                    }
-                    lastInboundHash = hash
-                }
+                thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
                 
                 // Intentionally NOT writing to clipboard automatically
             }
@@ -328,18 +343,17 @@ public final class SyncEngine: ObservableObject {
                 sourceDevice: item.deviceId,
                 timestamp: item.createdAt,
                 isFromThisDevice: false,
-                isSynced: true,
+                syncState: "synced",
                 isBookmarked: false,
                 rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                thumbnailData: thumbnailData,
                 mimeType: item.metadata
             )
             
-            await MainActor.run {
-                self.onLocalItemCopied?(incomingItem)
-            }
+            // Already on @MainActor — call directly
+            self.onLocalItemCopied?(incomingItem)
         } catch {
             syncStatus = .error(error.localizedDescription)
-            lastInboundHash = nil
         }
     }
     
@@ -348,7 +362,7 @@ public final class SyncEngine: ObservableObject {
         if item.kind == "text", let rawData = item.rawData, let str = String(data: rawData, encoding: .utf8) {
             clipboardMonitor.writeToClipboard(.text(str))
         } else if item.kind == "image", let rawData = item.rawData {
-            clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg"))
+            clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
         }
         NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
     }

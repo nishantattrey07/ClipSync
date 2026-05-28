@@ -2,7 +2,6 @@ import SwiftUI
 
 public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
-    @AppStorage("showLocalItemsInShared") private var showLocalItemsInShared: Bool = false
     
     public var body: some View {
         let url = KeychainHelper.shared.supabaseURL ?? "Not configured"
@@ -43,7 +42,10 @@ public struct SettingsView: View {
                 Text("Preferences")
                     .font(.headline)
                 
-                Toggle("Show items copied on this Mac in Shared tab", isOn: $showLocalItemsInShared)
+                Toggle("Auto-sync copied items to cloud", isOn: Binding(
+                    get: { Preferences.shared.autoSyncEnabled },
+                    set: { Preferences.shared.autoSyncEnabled = $0 }
+                ))
             }
             .padding()
             .background(Color.secondary.opacity(0.1))

@@ -40,13 +40,14 @@ public struct InstructionsView: View {
                     
                     alter publication supabase_realtime add table public.clipboard_items;
                     
-                    create or replace function public.get_clipboard_items(p_channel_id text, p_limit int)
+                    create or replace function public.get_clipboard_items(p_channel_id text, p_limit int default 50, p_after_id uuid default null)
                     returns setof public.clipboard_items
                     language sql
                     security definer
                     as $$
                       select * from public.clipboard_items
                       where channel_id = p_channel_id
+                      and (p_after_id is null or created_at < (select created_at from public.clipboard_items where id = p_after_id))
                       order by created_at desc
                       limit p_limit;
                     $$;

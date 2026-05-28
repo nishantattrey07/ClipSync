@@ -18,8 +18,6 @@ public struct PopoverContentView: View {
     @Query(sort: \LocalClipboardItem.timestamp, order: .reverse)
     private var localItems: [LocalClipboardItem]
     
-    @AppStorage("showLocalItemsInShared") private var showLocalItemsInShared: Bool = false
-    
     public var body: some View {
         VStack(spacing: 0) {
             // Header Tabs
@@ -43,7 +41,7 @@ public struct PopoverContentView: View {
             ScrollView {
                 LazyVStack(spacing: 4) {
                     if selectedTab == .local {
-                        ForEach(localItems) { item in
+                        ForEach(localItems.filter { $0.isFromThisDevice }) { item in
                             PopoverRowView(item: item, syncEngine: syncEngine)
                         }
                     } else if selectedTab == .shared {
@@ -62,7 +60,7 @@ public struct PopoverContentView: View {
                                 .buttonStyle(.borderedProminent)
                             }
                         } else {
-                            let sharedItems = localItems.filter { showLocalItemsInShared ? true : !$0.isFromThisDevice }
+                            let sharedItems = localItems.filter { !$0.isFromThisDevice }
                             ForEach(sharedItems) { item in
                                 PopoverRowView(item: item, syncEngine: syncEngine)
                             }
@@ -97,8 +95,8 @@ struct PopoverRowView: View {
     
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            // Only show image if present, no placeholder icon
-            if let imageData = item.rawData, item.kind == "image", let nsImage = NSImage(data: imageData) {
+            // Only show image if present, use thumbnail if available
+            if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -109,11 +107,19 @@ struct PopoverRowView: View {
                         isHoveringImage = hovering
                     }
                     .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 400, maxHeight: 400)
-                            .padding()
+                        if let fullData = item.rawData, let fullImage = NSImage(data: fullData) {
+                            Image(nsImage: fullImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: 400, maxHeight: 400)
+                                .padding()
+                        } else {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: 400, maxHeight: 400)
+                                .padding()
+                        }
                     }
             }
             
@@ -131,49 +137,70 @@ struct PopoverRowView: View {
                     
                     Spacer()
                     
-                    // Bookmark Button
-                    Button(action: {
-                        item.isBookmarked.toggle()
-                        try? modelContext.save()
-                    }) {
-                        Image(systemName: item.isBookmarked ? "star.fill" : "star")
-                            .foregroundColor(item.isBookmarked ? .yellow : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    
-                    // Sync Button
-                    if item.isSynced {
-                        Image(systemName: "cloud.fill")
-                            .foregroundColor(.green)
-                            .font(.system(size: 11))
-                    } else {
+                    // Action buttons — wrapped to prevent parent .onTapGesture from firing
+                    HStack(spacing: 4) {
+                        // Bookmark Button
                         Button(action: {
-                            syncEngine.syncItemManually(item)
+                            item.isBookmarked.toggle()
+                            try? modelContext.save()
                         }) {
-                            Image(systemName: "icloud.and.arrow.up")
-                                .foregroundColor(.blue)
+                            Image(systemName: item.isBookmarked ? "star.fill" : "star")
+                                .foregroundColor(item.isBookmarked ? .yellow : .secondary)
                         }
                         .buttonStyle(.plain)
+                        
+                        // Sync Button
+                        if item.syncState == "synced" {
+                            Image(systemName: "cloud.fill")
+                                .foregroundColor(.green)
+                                .font(.system(size: 11))
+                        } else if item.syncState == "syncing" {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if item.syncState == "failed" {
+                            Button(action: {
+                                syncEngine.syncItemManually(itemId: item.id)
+                            }) {
+                                Image(systemName: "exclamationmark.icloud")
+                                    .foregroundColor(.red)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button(action: {
+                                syncEngine.syncItemManually(itemId: item.id)
+                            }) {
+                                Image(systemName: "icloud.and.arrow.up")
+                                    .foregroundColor(.blue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        
+                        // Delete Button
+                        Button(action: {
+                            syncEngine.cancelSync(itemId: item.id)
+                            let itemId = item.id
+                            // Re-fetch safely before delete
+                            if let freshItem = try? modelContext.fetch(FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })).first {
+                                modelContext.delete(freshItem)
+                                try? modelContext.save()
+                            }
+                        }) {
+                            Image(systemName: "trash")
+                                .foregroundColor(.red)
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 4)
                     }
-                    
-                    // Delete Button
-                    Button(action: {
-                        modelContext.delete(item)
-                        try? modelContext.save()
-                    }) {
-                        Image(systemName: "trash")
-                            .foregroundColor(.red)
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 4)
+                    // Block parent .onTapGesture from firing when tapping buttons
+                    .onTapGesture {}
                 }
             }
         }
         .padding(8)
         .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
         .cornerRadius(8)
-        // Click to copy to clipboard
+        .contentShape(Rectangle())
         .onTapGesture {
             syncEngine.copyLocalToClipboard(item)
         }

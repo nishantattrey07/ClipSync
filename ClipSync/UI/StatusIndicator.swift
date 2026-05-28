@@ -34,14 +34,13 @@ public struct StatusIndicator: View {
                         .foregroundColor(.red)
                     Spacer()
                     Button("Retry") {
-                        Task {
-                            syncEngine.stop()
-                            syncEngine.syncStatus = .idle
-                            appState.checkConfiguration()
-                            if appState.isConnected {
-                                syncEngine.startRemoteSync()
-                            }
-                        }
+                        // Stop current sync and reset error state
+                        syncEngine.stop()
+                        syncEngine.syncStatus = .idle
+                        // Re-check configuration. AppDelegate's Combine subscription
+                        // on appState.$state will automatically call startRemoteSync()
+                        // once state transitions to .configured.
+                        appState.checkConfiguration()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

@@ -12,11 +12,16 @@ public final class LocalClipboardItem {
     public var isFromThisDevice: Bool
     
     // New fields for manual sync logic
-    public var isSynced: Bool
+    public var syncState: String
+    public var syncError: String?
+    public var syncedAt: Date?
+    public var contentHash: String?
+    
     public var isBookmarked: Bool
     
     // Original raw content for syncing later
     @Attribute(.externalStorage) public var rawData: Data?
+    public var thumbnailData: Data?
     public var mimeType: String?
     
     public init(
@@ -26,9 +31,13 @@ public final class LocalClipboardItem {
         sourceDevice: String,
         timestamp: Date = Date(),
         isFromThisDevice: Bool,
-        isSynced: Bool = false,
+        syncState: String = "local",
+        syncError: String? = nil,
+        syncedAt: Date? = nil,
+        contentHash: String? = nil,
         isBookmarked: Bool = false,
         rawData: Data? = nil,
+        thumbnailData: Data? = nil,
         mimeType: String? = nil
     ) {
         self.id = id
@@ -37,9 +46,13 @@ public final class LocalClipboardItem {
         self.sourceDevice = sourceDevice
         self.timestamp = timestamp
         self.isFromThisDevice = isFromThisDevice
-        self.isSynced = isSynced
+        self.syncState = syncState
+        self.syncError = syncError
+        self.syncedAt = syncedAt
+        self.contentHash = contentHash
         self.isBookmarked = isBookmarked
         self.rawData = rawData
+        self.thumbnailData = thumbnailData
         self.mimeType = mimeType
     }
 }

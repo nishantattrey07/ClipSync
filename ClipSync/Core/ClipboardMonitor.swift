@@ -3,7 +3,7 @@ import Combine
 
 public enum ClipboardContent {
     case text(String)
-    case image(data: Data, mimeType: String)
+    case image(data: Data, mimeType: String, thumbnailData: Data?)
     case unsupported
 }
 
@@ -61,7 +61,7 @@ public final class ClipboardMonitor: ObservableObject {
         switch content {
         case .text(let string):
             pasteboard.setString(string, forType: .string)
-        case .image(let data, _):
+        case .image(let data, _, _):
             if let image = NSImage(data: data) {
                 pasteboard.writeObjects([image])
             }

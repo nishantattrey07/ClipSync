@@ -27,20 +27,36 @@ public final class AppState: ObservableObject {
            let secret = KeychainHelper.shared.clipboardSecret {
             
             print("[AppState] Keychain credentials found. Validating...")
-            do {
-                try SupabaseManager.shared.initialize()
-                let keys = try KeyDerivation.deriveKeys(from: secret)
-                self.derivedKeys = keys
-                self.state = .configured
-                self.isConnected = true
-                print("[AppState] Successfully configured and connected.")
-            } catch {
-                print("[AppState] Error during initialization: \(error.localizedDescription)")
-                self.state = .error("Failed to initialize on launch")
-                self.isConnected = false
+            self.state = .connecting
+            
+            Task {
+                do {
+                    try SupabaseManager.shared.initialize()
+                    
+                    // Validate connection before marking as connected
+                    let validation = try await SupabaseManager.shared.validate()
+                    guard validation.isFullyValid else {
+                        throw NSError(domain: "ValidationFailed", code: 1, userInfo: [NSLocalizedDescriptionKey: "Supabase validation failed. Check DB setup."])
+                    }
+                    
+                    let keys = try KeyDerivation.deriveKeys(from: secret)
+                    
+                    await MainActor.run {
+                        self.derivedKeys = keys
+                        self.state = .configured
+                        self.isConnected = true
+                        print("[AppState] Successfully configured and connected.")
+                    }
+                } catch {
+                    print("[AppState] Error during initialization: \(error.localizedDescription)")
+                    await MainActor.run {
+                        self.state = .error("Failed to connect: \(error.localizedDescription)")
+                        self.isConnected = false
+                    }
+                }
             }
         } else {
-            print("[AppState] Keychain credentials missing. URL: \(KeychainHelper.shared.supabaseURL != nil), Key: \(KeychainHelper.shared.publishableKey != nil), Secret: \(KeychainHelper.shared.clipboardSecret != nil)")
+            print("[AppState] Keychain credentials missing.")
             self.state = .unconfigured
             self.isConnected = false
         }

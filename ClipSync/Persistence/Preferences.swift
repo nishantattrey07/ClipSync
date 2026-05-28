@@ -46,4 +46,9 @@ public final class Preferences {
         }
         set { defaults.set(newValue, forKey: "retentionHours") }
     }
+    
+    public var autoSyncEnabled: Bool {
+        get { defaults.bool(forKey: "autoSyncEnabled") }
+        set { defaults.set(newValue, forKey: "autoSyncEnabled") }
+    }
 }

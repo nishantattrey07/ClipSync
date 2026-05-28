@@ -13,7 +13,6 @@ public final class AppState: ObservableObject {
     @Published public var state: State = .unconfigured
     @Published public var derivedKeys: DerivedKeys?
     @Published public var isConnected = false
-    @Published public var history: [HistoryItem] = []
 
     public static let shared = AppState()
     
@@ -22,8 +21,8 @@ public final class AppState: ObservableObject {
     }
     
     public func checkConfiguration() {
-        if let url = KeychainHelper.shared.supabaseURL,
-           let key = KeychainHelper.shared.publishableKey,
+        if let _ = KeychainHelper.shared.supabaseURL,
+           let _ = KeychainHelper.shared.publishableKey,
            let secret = KeychainHelper.shared.clipboardSecret {
             
             do {
@@ -83,7 +82,6 @@ public final class AppState: ObservableObject {
         Preferences.shared.isConfigured = false
         self.derivedKeys = nil
         self.isConnected = false
-        self.history = []
         self.state = .unconfigured
     }
 }

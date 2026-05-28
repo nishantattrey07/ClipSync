@@ -32,17 +32,7 @@ public struct PopoverContentView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
                 
-                // Settings button
-                Button(action: {
-                    if let delegate = NSApplication.shared.delegate as? AppDelegate {
-                        delegate.openSettings()
-                    }
-                }) {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing)
+                Spacer()
             }
             .padding(.vertical, 8)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -57,11 +47,9 @@ public struct PopoverContentView: View {
                             PopoverRowView(item: item, syncEngine: syncEngine)
                         }
                     } else if selectedTab == .shared {
-                        let filteredHistory = appState.history.filter {
-                             showLocalItemsInShared ? true : !$0.isFromThisDevice
-                        }
-                        ForEach(filteredHistory) { historyItem in
-                            RemotePopoverRowView(item: historyItem, syncEngine: syncEngine)
+                        let sharedItems = localItems.filter { showLocalItemsInShared ? true : !$0.isFromThisDevice }
+                        ForEach(sharedItems) { item in
+                            PopoverRowView(item: item, syncEngine: syncEngine)
                         }
                     } else if selectedTab == .bookmark {
                         ForEach(localItems.filter { $0.isBookmarked }) { item in
@@ -164,61 +152,3 @@ struct PopoverRowView: View {
     }
 }
 
-// Remote Item Row (For Top tab)
-struct RemotePopoverRowView: View {
-    let item: HistoryItem
-    @ObservedObject var syncEngine: SyncEngine
-    @State private var isHoveringImage = false
-    
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            if let imageData = item.rawData, item.kind == "image", let nsImage = NSImage(data: imageData) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 32, height: 32)
-                    .cornerRadius(6)
-                    .clipped()
-                    .onHover { hovering in
-                        isHoveringImage = hovering
-                    }
-                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 400, maxHeight: 400)
-                            .padding()
-                    }
-            }
-            
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.preview)
-                    .font(.system(size: 13))
-                    .lineLimit(2)
-                    .foregroundColor(.primary)
-                    .help(item.kind == "text" ? (item.rawText ?? item.preview) : "")
-                
-                HStack {
-                    Text(item.sourceDevice)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.accentColor)
-                    
-                    Text("•")
-                        .foregroundColor(.secondary)
-                    
-                    Text(item.timestamp, style: .time)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .padding(8)
-        .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
-        .cornerRadius(8)
-        .onTapGesture {
-            Task {
-                await syncEngine.copyRemoteToClipboard(item)
-            }
-        }
-    }
-}

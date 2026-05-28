@@ -55,14 +55,12 @@ public final class SyncEngine: ObservableObject {
                 let deviceId = Preferences.shared.deviceId
                 let missedItems = try await catchUpManager.catchUp(channelId: channelIdStr, deviceId: deviceId)
                 
-                // For a true catch up, we would loop through and write the latest text to the clipboard.
-                // For now, let's just populate the UI history.
-                var historyItems: [HistoryItem] = []
                 for item in missedItems {
-                    var preview = item.kind == "text" ? "Encrypted Text" : "Encrypted Image"
+                    if item.deviceId == deviceId { continue }
                     
+                    var preview = item.kind == "text" ? "Received Text" : "Received Image"
+                    var rawData: Data? = nil
                     var rawText: String? = nil
-                    var imageUrl: String? = item.imageUrl
                     
                     if item.kind == "text", let ciphertext = item.ciphertext,
                        let encryptedData = Data(base64Encoded: ciphertext),
@@ -70,28 +68,29 @@ public final class SyncEngine: ObservableObject {
                        let decryptedText = String(data: decryptedData, encoding: .utf8) {
                         preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
                         rawText = decryptedText
+                    } else if item.kind == "image", let imageUrl = item.imageUrl {
+                        if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+                           let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
+                            rawData = decryptedData
+                        }
                     }
                     
-                    let histItem = HistoryItem(
+                    let incomingItem = LocalClipboardItem(
                         id: item.id,
                         kind: item.kind,
                         preview: preview,
-                        rawText: rawText,
-                        rawData: nil,
-                        imageUrl: imageUrl,
                         sourceDevice: item.deviceId,
                         timestamp: item.createdAt,
-                        isFromThisDevice: item.deviceId == deviceId
+                        isFromThisDevice: false,
+                        isSynced: true,
+                        isBookmarked: false,
+                        rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                        mimeType: item.metadata
                     )
-                    historyItems.append(histItem)
-                }
-                
-                await MainActor.run {
-                    var existing = AppState.shared.history
-                    let newIds = Set(historyItems.map { $0.id })
-                    existing.removeAll { newIds.contains($0.id) }
-                    existing.append(contentsOf: historyItems)
-                    AppState.shared.history = existing.sorted { $0.timestamp > $1.timestamp }
+                    
+                    await MainActor.run {
+                        self.onLocalItemCopied?(incomingItem)
+                    }
                 }
                 
             } catch {
@@ -291,23 +290,21 @@ public final class SyncEngine: ObservableObject {
             lastSyncedItem = item
             syncStatus = .idle
             
-            let histItem = HistoryItem(
+            let incomingItem = LocalClipboardItem(
                 id: item.id,
                 kind: item.kind,
                 preview: previewStr,
-                rawText: rawText,
-                rawData: rawData,
-                imageUrl: item.imageUrl,
                 sourceDevice: item.deviceId,
                 timestamp: item.createdAt,
-                isFromThisDevice: false
+                isFromThisDevice: false,
+                isSynced: true,
+                isBookmarked: false,
+                rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                mimeType: item.metadata
             )
             
             await MainActor.run {
-                AppState.shared.history.insert(histItem, at: 0)
-                if AppState.shared.history.count > 50 {
-                    AppState.shared.history.removeLast()
-                }
+                self.onLocalItemCopied?(incomingItem)
             }
         } catch {
             syncStatus = .error(error.localizedDescription)
@@ -325,25 +322,5 @@ public final class SyncEngine: ObservableObject {
         NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
     }
     
-    public func copyRemoteToClipboard(_ item: HistoryItem) async {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
-        
-        do {
-            activeItemId = item.id
-            if item.kind == "text", let text = item.rawText {
-                clipboardMonitor.writeToClipboard(.text(text))
-            } else if item.kind == "image", let imageUrl = item.imageUrl {
-                syncStatus = .receiving
-                let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imageUrl)
-                let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
-                clipboardMonitor.writeToClipboard(.image(data: decryptedData, mimeType: "image/jpeg"))
-                syncStatus = .idle
-            }
-            NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
-        } catch {
-            await MainActor.run {
-                syncStatus = .error(error.localizedDescription)
-            }
-        }
-    }
+
 }

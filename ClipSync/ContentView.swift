@@ -100,7 +100,7 @@ struct ContentView: View {
                         VStack(spacing: 0) {
                             StatusIndicator(syncEngine: syncEngine, appState: appState)
                             Divider()
-                            HistoryView(appState: appState)
+                            PopoverContentView(syncEngine: syncEngine)
                         }
                     }
                 case .instructions:

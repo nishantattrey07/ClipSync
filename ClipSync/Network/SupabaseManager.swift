@@ -48,7 +48,7 @@ public final class SupabaseManager {
             result.projectReachable = true
             result.rpcsExist = true
         } catch {
-            if let urlError = error as? URLError {
+            if error is URLError {
                 result.projectReachable = false
             } else {
                 result.projectReachable = true // We got an HTTP response, so it's reachable

@@ -14,8 +14,16 @@ public final class SupabaseManager {
               let anonKey = KeychainHelper.shared.publishableKey else {
             throw SupabaseError.missingCredentials
         }
-        
-        self.client = SupabaseClient(supabaseURL: url, supabaseKey: anonKey)
+        let options = SupabaseClientOptions(
+            auth: SupabaseClientOptions.AuthOptions(
+                emitLocalSessionAsInitialSession: true
+            )
+        )
+        self.client = SupabaseClient(
+            supabaseURL: url,
+            supabaseKey: anonKey,
+            options: options
+        )
     }
     
     public func validate() async throws -> ValidationResult {
@@ -32,8 +40,6 @@ public final class SupabaseManager {
         
         // 1. Check if we can reach the project by fetching time or just an empty RPC
         do {
-            // We just call an RPC we expect to exist. If it throws a 404, we can reach the project but RPC doesn't exist.
-            // If it times out or throws an SSL error, project is unreachable.
             struct PingParams: Encodable {
                 let p_channel_id: String
                 let p_limit: Int
@@ -42,7 +48,16 @@ public final class SupabaseManager {
             result.projectReachable = true
             result.rpcsExist = true
         } catch {
-            result.projectReachable = true // Assuming network works if we get an HTTP error back
+            if let urlError = error as? URLError {
+                result.projectReachable = false
+            } else {
+                result.projectReachable = true // We got an HTTP response, so it's reachable
+                // RPC failed, so we leave rpcsExist = false
+            }
+        }
+        
+        guard result.projectReachable else {
+            return result
         }
         
         // 2. Check if bucket exists
@@ -50,11 +65,18 @@ public final class SupabaseManager {
             _ = try await client.storage.from("clipboard-images").list()
             result.bucketExists = true
         } catch {
-            // Bucket missing or RLS blocking
+            result.bucketExists = false
         }
         
-        // We will assume realtime is enabled if the project is reachable for now.
-        result.realtimeEnabled = true
+        // 3. Check if realtime is working by making a test subscription
+        do {
+            let testChannel = client.realtimeV2.channel("public:clipboard_items:test_ping")
+            try await testChannel.subscribeWithError()
+            result.realtimeEnabled = true
+            await testChannel.unsubscribe()
+        } catch {
+            result.realtimeEnabled = false
+        }
         
         return result
     }

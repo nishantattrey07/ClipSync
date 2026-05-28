@@ -59,62 +59,63 @@ public final class KeychainHelper {
         }
     }
     
-    // Convenience for our three credentials
+    public struct AppCredentials: Codable {
+        public var supabaseURL: String?
+        public var publishableKey: String?
+        public var clipboardSecret: String?
+        public var cachedDerivedKeys: Data?
+    }
+
+    private var credentials: AppCredentials {
+        get {
+            guard let jsonString = try? load(key: "appCredentials"),
+                  let data = jsonString.data(using: .utf8),
+                  let creds = try? JSONDecoder().decode(AppCredentials.self, from: data) else {
+                return AppCredentials()
+            }
+            return creds
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let jsonString = String(data: data, encoding: .utf8) {
+                try? save(key: "appCredentials", value: jsonString)
+            }
+        }
+    }
+
     public var supabaseURL: String? {
-        get { try? load(key: "supabaseURL") }
+        get { credentials.supabaseURL }
         set { 
-            if let val = newValue { try? save(key: "supabaseURL", value: val) } 
-            else { try? delete(key: "supabaseURL") }
+            var creds = credentials
+            creds.supabaseURL = newValue
+            credentials = creds 
         }
     }
     
     public var publishableKey: String? {
-        get { try? load(key: "publishableKey") }
+        get { credentials.publishableKey }
         set { 
-            if let val = newValue { try? save(key: "publishableKey", value: val) } 
-            else { try? delete(key: "publishableKey") }
+            var creds = credentials
+            creds.publishableKey = newValue
+            credentials = creds 
         }
     }
     
     public var clipboardSecret: String? {
-        get { try? load(key: "clipboardSecret") }
+        get { credentials.clipboardSecret }
         set { 
-            if let val = newValue { try? save(key: "clipboardSecret", value: val) } 
-            else { try? delete(key: "clipboardSecret") }
+            var creds = credentials
+            creds.clipboardSecret = newValue
+            credentials = creds 
         }
     }
     
-    // Cached derived keys (stored as Data, not re-derived on every launch)
     public var cachedDerivedKeys: Data? {
-        get { 
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrAccount as String: "cachedDerivedKeys",
-                kSecReturnData as String: true,
-                kSecMatchLimit as String: kSecMatchLimitOne
-            ]
-            var dataTypeRef: AnyObject?
-            let status = SecItemCopyMatching(query as CFDictionary, &dataTypeRef)
-            if status == errSecSuccess { return dataTypeRef as? Data }
-            return nil
-        }
+        get { credentials.cachedDerivedKeys }
         set { 
-            let key = "cachedDerivedKeys"
-            if let val = newValue { 
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrAccount as String: key,
-                    kSecValueData as String: val
-                ]
-                SecItemDelete(query as CFDictionary)
-                SecItemAdd(query as CFDictionary, nil)
-            } else { 
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrAccount as String: key
-                ]
-                SecItemDelete(query as CFDictionary)
-            }
+            var creds = credentials
+            creds.cachedDerivedKeys = newValue
+            credentials = creds 
         }
     }
 }

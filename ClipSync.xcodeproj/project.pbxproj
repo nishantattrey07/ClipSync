@@ -6,13 +6,31 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		AF24DE742FC72D8600C8252A /* Argon2Swift in Frameworks */ = {isa = PBXBuildFile; productRef = AF24DE732FC72D8600C8252A /* Argon2Swift */; };
+		AF24DE922FC733B400C8252A /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = AF24DE912FC733B400C8252A /* Supabase */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		AF24DE612FC72B3E00C8252A /* ClipSync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		AF24DE702FC72BFF00C8252A /* Exceptions for "ClipSync" folder in "ClipSync" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = AF24DE602FC72B3E00C8252A /* ClipSync */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		AF24DE632FC72B3E00C8252A /* ClipSync */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				AF24DE702FC72BFF00C8252A /* Exceptions for "ClipSync" folder in "ClipSync" target */,
+			);
 			path = ClipSync;
 			sourceTree = "<group>";
 		};
@@ -23,6 +41,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AF24DE922FC733B400C8252A /* Supabase in Frameworks */,
+				AF24DE742FC72D8600C8252A /* Argon2Swift in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -33,6 +53,7 @@
 			isa = PBXGroup;
 			children = (
 				AF24DE632FC72B3E00C8252A /* ClipSync */,
+				AF24DE902FC733B400C8252A /* Frameworks */,
 				AF24DE622FC72B3E00C8252A /* Products */,
 			);
 			sourceTree = "<group>";
@@ -43,6 +64,13 @@
 				AF24DE612FC72B3E00C8252A /* ClipSync.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		AF24DE902FC733B400C8252A /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -65,6 +93,8 @@
 			);
 			name = ClipSync;
 			packageProductDependencies = (
+				AF24DE732FC72D8600C8252A /* Argon2Swift */,
+				AF24DE912FC733B400C8252A /* Supabase */,
 			);
 			productName = ClipSync;
 			productReference = AF24DE612FC72B3E00C8252A /* ClipSync.app */;
@@ -94,6 +124,10 @@
 			);
 			mainGroup = AF24DE582FC72B3E00C8252A;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				AF24DE712FC72C8D00C8252A /* XCRemoteSwiftPackageReference "supabase-swift" */,
+				AF24DE722FC72D8600C8252A /* XCRemoteSwiftPackageReference "Argon2Swift" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = AF24DE622FC72B3E00C8252A /* Products */;
 			projectDirPath = "";
@@ -255,11 +289,14 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ClipSync/Info.plist;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nishantattrey.ClipSync;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -285,11 +322,14 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ClipSync/Info.plist;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nishantattrey.ClipSync;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -325,6 +365,38 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AF24DE712FC72C8D00C8252A /* XCRemoteSwiftPackageReference "supabase-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/supabase/supabase-swift.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.5.1;
+			};
+		};
+		AF24DE722FC72D8600C8252A /* XCRemoteSwiftPackageReference "Argon2Swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tmthecoder/Argon2Swift.git";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AF24DE732FC72D8600C8252A /* Argon2Swift */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF24DE722FC72D8600C8252A /* XCRemoteSwiftPackageReference "Argon2Swift" */;
+			productName = Argon2Swift;
+		};
+		AF24DE912FC733B400C8252A /* Supabase */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AF24DE712FC72C8D00C8252A /* XCRemoteSwiftPackageReference "supabase-swift" */;
+			productName = Supabase;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = AF24DE592FC72B3E00C8252A /* Project object */;
 }

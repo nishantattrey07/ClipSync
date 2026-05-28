@@ -1,0 +1,116 @@
+import Cocoa
+import SwiftUI
+import SwiftData
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    var statusItem: NSStatusItem!
+    var popover: NSPopover!
+    var settingsWindow: NSWindow?
+    
+    // Core Data / SwiftData container passed from App
+    var modelContainer: ModelContainer?
+    
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Create the popover
+        let popover = NSPopover()
+        popover.contentSize = NSSize(width: 320, height: 500)
+        popover.behavior = .transient
+        self.popover = popover
+        
+        self.modelContainer = AppDependencies.shared.modelContainer
+        self.setPopoverContent(syncEngine: AppDependencies.shared.syncEngine, appState: AppDependencies.shared.appState)
+        
+        NotificationCenter.default.addObserver(forName: NSNotification.Name("closePopover"), object: nil, queue: .main) { [weak self] _ in
+            self?.popover?.performClose(nil)
+        }
+        
+        // Start sync engine if already configured
+        if AppDependencies.shared.appState.state == .configured {
+            AppDependencies.shared.syncEngine.start()
+        }
+        
+        // Create the status item
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        
+        if let button = self.statusItem.button {
+            button.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "ClipSync")
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+    
+    func setPopoverContent(syncEngine: SyncEngine, appState: AppState) {
+        guard let container = modelContainer else { return }
+        
+        let contentView = PopoverContentView(syncEngine: syncEngine)
+            .environmentObject(appState)
+            .modelContainer(container)
+        
+        popover.contentViewController = NSHostingController(rootView: contentView)
+    }
+    
+    @objc func togglePopover(_ sender: AnyObject?) {
+        guard let event = NSApp.currentEvent else { return }
+        
+        if event.type == .rightMouseUp {
+            // Right click: Show context menu
+            showContextMenu()
+        } else {
+            // Left click: Toggle popover
+            if popover.isShown {
+                closePopover(sender)
+            } else {
+                showPopover(sender)
+            }
+        }
+    }
+    
+    func showPopover(_ sender: AnyObject?) {
+        if let button = statusItem.button {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+    
+    func closePopover(_ sender: AnyObject?) {
+        popover.performClose(sender)
+    }
+    
+    func showContextMenu() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Settings & Instructions", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Quit ClipSync", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil // Reset so next click isn't stuck as menu
+    }
+    
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            guard let container = modelContainer else { return }
+            let contentView = ContentView(syncEngine: AppDependencies.shared.syncEngine)
+                .environmentObject(AppDependencies.shared.appState)
+                .modelContainer(container)
+            
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 600, height: 450),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "ClipSync Settings"
+            window.contentViewController = NSHostingController(rootView: contentView)
+            window.center()
+            window.isReleasedWhenClosed = false
+            self.settingsWindow = window
+        }
+        
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        
+        // Also close popover if it's open
+        popover.performClose(nil)
+    }
+}

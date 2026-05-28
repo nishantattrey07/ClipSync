@@ -1,0 +1,224 @@
+import SwiftUI
+import SwiftData
+
+enum PopoverTab: String, CaseIterable, Identifiable {
+    case local = "Local"
+    case shared = "Shared"
+    case bookmark = "Bookmarks"
+    
+    var id: String { self.rawValue }
+}
+
+public struct PopoverContentView: View {
+    @ObservedObject var syncEngine: SyncEngine
+    @EnvironmentObject var appState: AppState
+    @Environment(\.modelContext) private var modelContext
+    @State private var selectedTab: PopoverTab = .local
+    
+    @Query(sort: \LocalClipboardItem.timestamp, order: .reverse)
+    private var localItems: [LocalClipboardItem]
+    
+    @AppStorage("showLocalItemsInShared") private var showLocalItemsInShared: Bool = false
+    
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Header Tabs
+            HStack {
+                Picker("", selection: $selectedTab) {
+                    ForEach(PopoverTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                
+                // Settings button
+                Button(action: {
+                    if let delegate = NSApplication.shared.delegate as? AppDelegate {
+                        delegate.openSettings()
+                    }
+                }) {
+                    Image(systemName: "ellipsis.circle")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing)
+            }
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .windowBackgroundColor))
+            
+            Divider()
+            
+            // Content
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    if selectedTab == .local {
+                        ForEach(localItems) { item in
+                            PopoverRowView(item: item, syncEngine: syncEngine)
+                        }
+                    } else if selectedTab == .shared {
+                        let filteredHistory = appState.history.filter {
+                             showLocalItemsInShared ? true : !$0.isFromThisDevice
+                        }
+                        ForEach(filteredHistory) { historyItem in
+                            RemotePopoverRowView(item: historyItem, syncEngine: syncEngine)
+                        }
+                    } else if selectedTab == .bookmark {
+                        ForEach(localItems.filter { $0.isBookmarked }) { item in
+                            PopoverRowView(item: item, syncEngine: syncEngine)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 8)
+            }
+        }
+        .frame(width: 320, height: 500)
+    }
+}
+
+// Local Item Row
+struct PopoverRowView: View {
+    let item: LocalClipboardItem
+    @ObservedObject var syncEngine: SyncEngine
+    @Environment(\.modelContext) private var modelContext
+    @State private var isHoveringImage = false
+    
+    var fullText: String {
+        if item.kind == "text", let data = item.rawData, let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return item.preview
+    }
+    
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            // Only show image if present, no placeholder icon
+            if let imageData = item.rawData, item.kind == "image", let nsImage = NSImage(data: imageData) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 32, height: 32)
+                    .cornerRadius(6)
+                    .clipped()
+                    .onHover { hovering in
+                        isHoveringImage = hovering
+                    }
+                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 400, maxHeight: 400)
+                            .padding()
+                    }
+            }
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.preview)
+                    .font(.system(size: 13))
+                    .lineLimit(2)
+                    .foregroundColor(.primary)
+                    .help(item.kind == "text" ? fullText : "")
+                
+                HStack {
+                    Text(item.timestamp, style: .time)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    
+                    Spacer()
+                    
+                    // Bookmark Button
+                    Button(action: {
+                        item.isBookmarked.toggle()
+                        try? modelContext.save()
+                    }) {
+                        Image(systemName: item.isBookmarked ? "star.fill" : "star")
+                            .foregroundColor(item.isBookmarked ? .yellow : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    
+                    // Sync Button
+                    if item.isSynced {
+                        Image(systemName: "cloud.fill")
+                            .foregroundColor(.green)
+                            .font(.system(size: 11))
+                    } else {
+                        Button(action: {
+                            syncEngine.syncItemManually(item)
+                        }) {
+                            Image(systemName: "icloud.and.arrow.up")
+                                .foregroundColor(.blue)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .cornerRadius(8)
+        // Click to copy to clipboard
+        .onTapGesture {
+            syncEngine.copyLocalToClipboard(item)
+        }
+    }
+}
+
+// Remote Item Row (For Top tab)
+struct RemotePopoverRowView: View {
+    let item: HistoryItem
+    @ObservedObject var syncEngine: SyncEngine
+    @State private var isHoveringImage = false
+    
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let imageData = item.rawData, item.kind == "image", let nsImage = NSImage(data: imageData) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 32, height: 32)
+                    .cornerRadius(6)
+                    .clipped()
+                    .onHover { hovering in
+                        isHoveringImage = hovering
+                    }
+                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 400, maxHeight: 400)
+                            .padding()
+                    }
+            }
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.preview)
+                    .font(.system(size: 13))
+                    .lineLimit(2)
+                    .foregroundColor(.primary)
+                    .help(item.kind == "text" ? (item.rawText ?? item.preview) : "")
+                
+                HStack {
+                    Text(item.sourceDevice)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.accentColor)
+                    
+                    Text("•")
+                        .foregroundColor(.secondary)
+                    
+                    Text(item.timestamp, style: .time)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(8)
+        .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .cornerRadius(8)
+        .onTapGesture {
+            Task {
+                await syncEngine.copyRemoteToClipboard(item)
+            }
+        }
+    }
+}

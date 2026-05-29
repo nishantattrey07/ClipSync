@@ -22,8 +22,8 @@ public final class AppState: ObservableObject {
     
     public func checkConfiguration() {
         print("[AppState] checkConfiguration() called")
-        if let url = KeychainHelper.shared.supabaseURL,
-           let key = KeychainHelper.shared.publishableKey,
+        if KeychainHelper.shared.supabaseURL != nil,
+           KeychainHelper.shared.publishableKey != nil,
            let secret = KeychainHelper.shared.clipboardSecret {
             
             print("[AppState] Keychain credentials found. Validating...")
@@ -41,18 +41,14 @@ public final class AppState: ObservableObject {
                     
                     let keys = try KeyDerivation.deriveKeys(from: secret)
                     
-                    await MainActor.run {
-                        self.derivedKeys = keys
-                        self.state = .configured
-                        self.isConnected = true
-                        print("[AppState] Successfully configured and connected.")
-                    }
+                    self.derivedKeys = keys
+                    self.state = .configured
+                    self.isConnected = true
+                    print("[AppState] Successfully configured and connected.")
                 } catch {
                     print("[AppState] Error during initialization: \(error.localizedDescription)")
-                    await MainActor.run {
-                        self.state = .error("Failed to connect: \(error.localizedDescription)")
-                        self.isConnected = false
-                    }
+                    self.state = .error("Failed to connect: \(error.localizedDescription)")
+                    self.isConnected = false
                 }
             }
         } else {

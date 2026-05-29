@@ -2,26 +2,110 @@ import AppKit
 import UniformTypeIdentifiers
 
 public final class ContentProcessor {
+    
+    /// Image file extensions we recognize when reading file URLs from clipboard
+    private static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "heic", "heif", "webp", "svg"
+    ]
+    
+    /// Maximum file size we'll attempt to read from disk (20 MB)
+    private static let maxFileReadSize: UInt64 = 20_000_000
+    
     public static func processClipboard(_ pasteboard: NSPasteboard) -> ClipboardContent? {
+        let hasFileURL = pasteboard.types?.contains(.fileURL) ?? false
+        
+        // ── 1. File URL present → Finder copy ──
+        // When you copy a file in Finder, macOS places both a file URL and a string
+        // (the filename) on the clipboard. We must handle file URLs FIRST to avoid
+        // capturing filenames as plain text.
+        if hasFileURL {
+            if let urls = pasteboard.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL], !urls.isEmpty {
+                
+                // Single image file → read actual image data from disk
+                if urls.count == 1, isImageFile(urls[0]) {
+                    if let imageContent = readImageFromFile(urls[0]) {
+                        return imageContent
+                    }
+                }
+                // Multiple files or non-image files → fall through to string below
+            }
+        }
+        
+        // ── 2. No file URL → check for raw image data (screenshots, in-app copies) ──
+        // Screenshots and "Copy Image" in browsers put TIFF/PNG directly on the clipboard
+        // without a file URL. We check this BEFORE string because some apps also put a
+        // text description alongside image data.
+        if !hasFileURL {
+            if let tiffData = pasteboard.data(forType: .tiff) {
+                if let (data, mime) = canonicalizeImage(tiffData, type: .tiff) {
+                    let thumbnail = generateThumbnail(from: data)
+                    return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
+                }
+            } else if let pngData = pasteboard.data(forType: .png) {
+                if let (data, mime) = canonicalizeImage(pngData, type: .png) {
+                    let thumbnail = generateThumbnail(from: data)
+                    return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
+                }
+            }
+        }
+        
+        // ── 3. Fall back to plain text ──
         if let string = pasteboard.string(forType: .string) {
             return .text(string)
         }
         
-        // Handle images (macOS screenshot places TIFF on clipboard)
-        if let tiffData = pasteboard.data(forType: .tiff) {
-            if let (data, mime) = canonicalizeImage(tiffData, type: .tiff) {
-                let thumbnail = generateThumbnail(from: data)
-                return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
+        return .unsupported
+    }
+    
+    // MARK: - File URL Helpers
+    
+    /// Check if a URL points to a recognized image file
+    private static func isImageFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return imageExtensions.contains(ext)
+    }
+    
+    /// Read image data from a file URL, respecting size limits
+    private static func readImageFromFile(_ url: URL) -> ClipboardContent? {
+        // Check file size before reading
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? UInt64,
+              fileSize <= maxFileReadSize else {
+            print("[ContentProcessor] Image file too large or unreadable: \(url.lastPathComponent)")
+            return nil
+        }
+        
+        // Use NSImage to handle all macOS-supported image formats
+        // (PNG, JPEG, TIFF, HEIC, WebP, etc.)
+        guard let image = NSImage(contentsOf: url),
+              let tiffData = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiffData) else {
+            print("[ContentProcessor] Could not load image: \(url.lastPathComponent)")
+            return nil
+        }
+        
+        let ext = url.pathExtension.lowercased()
+        let isPNG = (ext == "png")
+        
+        if isPNG {
+            if let pngData = rep.representation(using: .png, properties: [:]) {
+                let thumbnail = generateThumbnail(from: pngData)
+                return .image(data: pngData, mimeType: "image/png", thumbnailData: thumbnail)
             }
-        } else if let pngData = pasteboard.data(forType: .png) {
-            if let (data, mime) = canonicalizeImage(pngData, type: .png) {
-                let thumbnail = generateThumbnail(from: data)
-                return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
+        } else {
+            if let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+                let thumbnail = generateThumbnail(from: jpegData)
+                return .image(data: jpegData, mimeType: "image/jpeg", thumbnailData: thumbnail)
             }
         }
         
-        return .unsupported
+        return nil
     }
+    
+    // MARK: - Image Processing
     
     public static func canonicalizeImage(_ data: Data, type: NSBitmapImageRep.FileType) -> (Data, String)? {
         guard let rep = NSBitmapImageRep(data: data) else { return nil }
@@ -59,6 +143,8 @@ public final class ContentProcessor {
         }
         return bitmapRep.representation(using: .jpeg, properties: [.compressionFactor: 0.7])
     }
+    
+    // MARK: - Utilities
     
     public static func canonicalBytes(for content: ClipboardContent) -> Data? {
         switch content {

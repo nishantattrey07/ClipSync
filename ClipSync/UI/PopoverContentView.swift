@@ -41,33 +41,32 @@ public struct PopoverContentView: View {
             ScrollView {
                 LazyVStack(spacing: 4) {
                     if selectedTab == .local {
-                        ForEach(localItems.filter { $0.isFromThisDevice }) { item in
-                            PopoverRowView(item: item, syncEngine: syncEngine)
-                        }
-                    } else if selectedTab == .shared {
-                        if !appState.isConnected {
-                            VStack(spacing: 16) {
-                                Spacer().frame(height: 50)
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 40))
-                                    .foregroundColor(.orange)
-                                Text("App is not configured or lost Keychain access.")
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal)
-                                Button("Open Settings to Reconfigure") {
-                                    NSApp.sendAction(#selector(AppDelegate.openSettings), to: nil, from: nil)
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
+                        let deviceItems = localItems.filter { $0.isFromThisDevice }
+                        if deviceItems.isEmpty {
+                            EmptyTabView(
+                                icon: "doc.on.clipboard",
+                                title: "No clipboard history",
+                                subtitle: "Items you copy will appear here."
+                            )
                         } else {
-                            let sharedItems = localItems.filter { !$0.isFromThisDevice }
-                            ForEach(sharedItems) { item in
+                            ForEach(deviceItems) { item in
                                 PopoverRowView(item: item, syncEngine: syncEngine)
                             }
                         }
+                    } else if selectedTab == .shared {
+                        sharedTabContent
                     } else if selectedTab == .bookmark {
-                        ForEach(localItems.filter { $0.isBookmarked }) { item in
-                            PopoverRowView(item: item, syncEngine: syncEngine)
+                        let bookmarkedItems = localItems.filter { $0.isBookmarked }
+                        if bookmarkedItems.isEmpty {
+                            EmptyTabView(
+                                icon: "star",
+                                title: "No bookmarks",
+                                subtitle: "Star items to keep them from being auto-deleted."
+                            )
+                        } else {
+                            ForEach(bookmarkedItems) { item in
+                                PopoverRowView(item: item, syncEngine: syncEngine)
+                            }
                         }
                     }
                 }
@@ -75,7 +74,104 @@ public struct PopoverContentView: View {
                 .padding(.horizontal, 8)
             }
         }
-        .frame(width: 320, height: 500)
+    }
+    
+    @ViewBuilder
+    private var sharedTabContent: some View {
+        switch appState.state {
+        case .unconfigured:
+            VStack(spacing: 16) {
+                Spacer().frame(height: 40)
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 36))
+                    .foregroundColor(.secondary)
+                Text("Not Configured")
+                    .font(.headline)
+                Text("Connect your Supabase project to share clipboard across devices.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                Button("Open Settings") {
+                    NSApp.sendAction(#selector(AppDelegate.openSettings), to: nil, from: nil)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        case .connecting:
+            VStack(spacing: 16) {
+                Spacer().frame(height: 60)
+                ProgressView()
+                    .controlSize(.large)
+                Text("Connecting...")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+        case .error(let msg):
+            VStack(spacing: 12) {
+                Spacer().frame(height: 30)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 36))
+                    .foregroundColor(.orange)
+                Text("Connection Error")
+                    .font(.headline)
+                Text(msg)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                    .lineLimit(3)
+                HStack(spacing: 12) {
+                    Button("Retry") {
+                        AppDependencies.shared.syncEngine.stop()
+                        AppDependencies.shared.syncEngine.syncStatus = .idle
+                        appState.checkConfiguration()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Settings") {
+                        NSApp.sendAction(#selector(AppDelegate.openSettings), to: nil, from: nil)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        case .configured:
+            if !appState.isConnected {
+                // Configured but lost connection
+                VStack(spacing: 12) {
+                    Spacer().frame(height: 40)
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 36))
+                        .foregroundColor(.orange)
+                    Text("Disconnected")
+                        .font(.headline)
+                    Text("Lost connection to server.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Retry") {
+                        AppDependencies.shared.syncEngine.stop()
+                        AppDependencies.shared.syncEngine.syncStatus = .idle
+                        appState.checkConfiguration()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            } else {
+                let sharedItems = localItems.filter { !$0.isFromThisDevice }
+                if sharedItems.isEmpty {
+                    EmptyTabView(
+                        icon: "tray",
+                        title: "No shared items yet",
+                        subtitle: "Items shared from other devices will appear here."
+                    )
+                } else {
+                    ForEach(sharedItems) { item in
+                        PopoverRowView(item: item, syncEngine: syncEngine)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -207,3 +303,27 @@ struct PopoverRowView: View {
     }
 }
 
+// Reusable empty state view for tabs
+struct EmptyTabView: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    
+    var body: some View {
+        VStack(spacing: 12) {
+            Spacer().frame(height: 60)
+            Image(systemName: icon)
+                .font(.system(size: 32))
+                .foregroundColor(.secondary.opacity(0.6))
+            Text(title)
+                .font(.subheadline)
+                .fontWeight(.medium)
+                .foregroundColor(.secondary)
+            Text(subtitle)
+                .font(.caption)
+                .foregroundColor(.secondary.opacity(0.8))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+        }
+    }
+}

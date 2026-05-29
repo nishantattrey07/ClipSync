@@ -24,7 +24,6 @@ public final class SyncEngine: ObservableObject {
     private let catchUpManager = CatchUpManager()
     
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
-    private var suppressUntil: Date?
     private var debounceTask: Task<Void, Never>?
     private var isRunning = false
     

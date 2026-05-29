@@ -99,9 +99,13 @@ struct ContentView: View {
                     } else {
                         VStack(spacing: 0) {
                             StatusIndicator(syncEngine: syncEngine, appState: appState)
+                                .frame(maxWidth: 800)
                             Divider()
                             PopoverContentView(syncEngine: syncEngine)
+                                .frame(maxWidth: 800)
                         }
+                        .padding(.top, 24) // Breathing room from the title bar
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
                 case .instructions:
                     InstructionsView()
@@ -113,10 +117,14 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 600, minHeight: 450)
+        .frame(minWidth: 700, minHeight: 500)
         .onAppear {
             if appState.state == .unconfigured {
                 selectedTab = .instructions
+            } else if case .error = appState.state {
+                selectedTab = .settings
+            } else if !appState.isConnected && appState.state != .connecting {
+                selectedTab = .settings
             }
         }
     }

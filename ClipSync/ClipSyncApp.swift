@@ -8,20 +8,7 @@
 import SwiftUI
 import SwiftData
 
-struct MenuBarContent: View {
-    @Environment(\.openWindow) private var openWindow
-    
-    var body: some View {
-        Button("Open ClipSync") {
-            openWindow(id: "main")
-            NSApplication.shared.activate(ignoringOtherApps: true)
-        }
-        Divider()
-        Button("Quit") {
-            NSApplication.shared.terminate(nil)
-        }
-    }
-}
+
 
 class AppDependencies {
     static let shared = AppDependencies()
@@ -78,12 +65,12 @@ class AppDependencies {
                     print("SwiftData save failed: \(error)")
                 }
                 
-                // Limit to 1000 items (excluding bookmarks)
+                // Limit to 200 items (excluding bookmarks)
                 let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [SortDescriptor(\.timestamp, order: .forward)])
                 if let items = try? context.fetch(descriptor) {
                     let unbookmarkedItems = items.filter { !$0.isBookmarked }
-                    if unbookmarkedItems.count > 1000 {
-                        let itemsToDelete = unbookmarkedItems.prefix(unbookmarkedItems.count - 1000)
+                    if unbookmarkedItems.count > 200 {
+                        let itemsToDelete = unbookmarkedItems.prefix(unbookmarkedItems.count - 200)
                         for item in itemsToDelete {
                             context.delete(item)
                         }

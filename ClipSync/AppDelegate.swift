@@ -55,6 +55,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let container = modelContainer else { return }
         
         let contentView = PopoverContentView(syncEngine: syncEngine)
+            .frame(width: 320, height: 500)
             .environmentObject(appState)
             .modelContainer(container)
         
@@ -94,9 +95,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit ClipSync", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil // Reset so next click isn't stuck as menu
+        // Use popUp directly — reliable and synchronous, unlike the old
+        // statusItem.menu + performClick + nil approach which had timing issues
+        if let button = statusItem.button {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 5), in: button)
+        }
     }
     
     @objc func openSettings() {
@@ -107,7 +110,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 .modelContainer(container)
             
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 600, height: 450),
+                contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false

@@ -21,6 +21,7 @@ public final class LocalClipboardItem {
     
     // Original raw content for syncing later
     @Attribute(.externalStorage) public var rawData: Data?
+    public var rtfData: Data?
     public var thumbnailData: Data?
     public var mimeType: String?
     
@@ -37,6 +38,7 @@ public final class LocalClipboardItem {
         contentHash: String? = nil,
         isBookmarked: Bool = false,
         rawData: Data? = nil,
+        rtfData: Data? = nil,
         thumbnailData: Data? = nil,
         mimeType: String? = nil
     ) {
@@ -52,6 +54,7 @@ public final class LocalClipboardItem {
         self.contentHash = contentHash
         self.isBookmarked = isBookmarked
         self.rawData = rawData
+        self.rtfData = rtfData
         self.thumbnailData = thumbnailData
         self.mimeType = mimeType
     }

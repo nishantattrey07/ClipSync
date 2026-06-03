@@ -2,7 +2,7 @@ import AppKit
 import Combine
 
 public enum ClipboardContent {
-    case text(String)
+    case text(String, rtfData: Data? = nil)
     case image(data: Data, mimeType: String, thumbnailData: Data?)
     case unsupported
 }
@@ -22,14 +22,14 @@ public final class ClipboardMonitor: ObservableObject {
         lastChangeCount = pasteboard.changeCount
         
         monitorTask = Task { [weak self] in
-            print("[ClipboardMonitor] Task loop started. Initial changeCount: \(self?.lastChangeCount ?? 0)")
+            AppLogger.shared.info("Task loop started. Initial changeCount: \(self?.lastChangeCount ?? 0)", category: .clipboard)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 await MainActor.run {
                     self?.checkForChanges()
                 }
             }
-            print("[ClipboardMonitor] Task loop cancelled")
+            AppLogger.shared.info("Task loop cancelled", category: .clipboard)
         }
     }
     
@@ -41,14 +41,14 @@ public final class ClipboardMonitor: ObservableObject {
     private func checkForChanges() {
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
-        print("[ClipboardMonitor] Change detected! Old: \(lastChangeCount), New: \(currentCount)")
+        AppLogger.shared.debug("Change detected! Old: \(lastChangeCount), New: \(currentCount)", category: .clipboard)
         lastChangeCount = currentCount
         
         if let content = readClipboard() {
-            print("[ClipboardMonitor] Successfully read content")
+            AppLogger.shared.debug("Successfully read content", category: .clipboard)
             onClipboardChanged?(content)
         } else {
-            print("[ClipboardMonitor] readClipboard returned nil or unsupported")
+            AppLogger.shared.debug("readClipboard returned nil or unsupported", category: .clipboard)
         }
     }
     
@@ -59,8 +59,13 @@ public final class ClipboardMonitor: ObservableObject {
     public func writeToClipboard(_ content: ClipboardContent) {
         pasteboard.clearContents()
         switch content {
-        case .text(let string):
-            pasteboard.setString(string, forType: .string)
+        case .text(let string, let rtfData):
+            if let rtf = rtfData {
+                pasteboard.setData(rtf, forType: .rtf)
+                pasteboard.setString(string, forType: .string)
+            } else {
+                pasteboard.setString(string, forType: .string)
+            }
         case .image(let data, _, _):
             if let image = NSImage(data: data) {
                 pasteboard.writeObjects([image])

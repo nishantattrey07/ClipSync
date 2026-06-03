@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import SwiftData
 
 enum AppTab: String, CaseIterable {
     case home = "Home"
@@ -27,6 +28,7 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     
     @State private var selectedTab: AppTab = .home
+    @State private var showClearConfirmation = false
     
     var body: some View {
         HStack(spacing: 0) {
@@ -68,6 +70,21 @@ struct ContentView: View {
                 
                 Spacer()
                 
+                // Clear History button
+                Button(action: {
+                    showClearConfirmation = true
+                }) {
+                    HStack {
+                        Image(systemName: "trash")
+                        Text("Clear History")
+                    }
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                
                 // Quit button
                 Button(action: {
                     NSApplication.shared.terminate(nil)
@@ -87,6 +104,14 @@ struct ContentView: View {
             .padding()
             .frame(width: 220)
             .background(Color(nsColor: .windowBackgroundColor).darker(by: 0.05)) // Subtle darker sidebar
+            .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button("Clear All", role: .destructive) {
+                    clearAllNonBookmarked()
+                }
+            } message: {
+                Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
+            }
             
             Divider()
             
@@ -126,6 +151,17 @@ struct ContentView: View {
             } else if !appState.isConnected && appState.state != .connecting {
                 selectedTab = .settings
             }
+        }
+    }
+    
+    private func clearAllNonBookmarked() {
+        let context = AppDependencies.shared.modelContainer.mainContext
+        let descriptor = SwiftData.FetchDescriptor<LocalClipboardItem>()
+        if let items = try? context.fetch(descriptor) {
+            for item in items where !item.isBookmarked {
+                context.delete(item)
+            }
+            try? context.save()
         }
     }
 }

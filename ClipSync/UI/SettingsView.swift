@@ -1,8 +1,13 @@
 import SwiftUI
+import SwiftData
 
 public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var syncEngine = AppDependencies.shared.syncEngine
+    @State private var showClearConfirmation = false
+    @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
+    @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
+    @State private var imageRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.imageRetentionPeriod) ?? .never
     
     public var body: some View {
         let url = KeychainHelper.shared.supabaseURL ?? "Not configured"
@@ -69,13 +74,77 @@ public struct SettingsView: View {
                     Text("Preferences")
                         .font(.headline)
                     
-                    Toggle("Auto-sync copied items to cloud", isOn: Binding(
-                        get: { Preferences.shared.autoSyncEnabled },
-                        set: { Preferences.shared.autoSyncEnabled = $0 }
-                    ))
+                    Toggle("Auto-sync copied items to cloud", isOn: $autoSyncEnabled)
                     .toggleStyle(.switch)
+                    .onChange(of: autoSyncEnabled) { _, newValue in
+                        Preferences.shared.autoSyncEnabled = newValue
+                    }
                     
                     Text("When enabled, all copied items will be automatically uploaded.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    
+                    Divider().padding(.vertical, 4)
+                    
+                    Text("Auto-Cleanup")
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                    
+                    HStack {
+                        Text("Delete text items after:")
+                            .font(.subheadline)
+                        Spacer()
+                        Picker("", selection: $textRetention) {
+                            ForEach(RetentionOption.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                        .frame(width: 140)
+                        .onChange(of: textRetention) { _, newValue in
+                            Preferences.shared.textRetentionPeriod = newValue.rawValue
+                        }
+                    }
+                    
+                    HStack {
+                        Text("Delete image items after:")
+                            .font(.subheadline)
+                        Spacer()
+                        Picker("", selection: $imageRetention) {
+                            ForEach(RetentionOption.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                        .frame(width: 140)
+                        .onChange(of: imageRetention) { _, newValue in
+                            Preferences.shared.imageRetentionPeriod = newValue.rawValue
+                        }
+                    }
+                    
+                    Text("Bookmarked items are never auto-deleted.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding()
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(10)
+                
+                // Data Management Card
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Data Management")
+                        .font(.headline)
+                    
+                    Button(role: .destructive) {
+                        showClearConfirmation = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "trash")
+                            Text("Clear All History")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    
+                    Text("Deletes all non-bookmarked items. Bookmarks are preserved.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -97,6 +166,25 @@ public struct SettingsView: View {
                 .controlSize(.large)
             }
             .padding()
+        }
+        .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear All", role: .destructive) {
+                clearAllNonBookmarked()
+            }
+        } message: {
+            Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
+        }
+    }
+    
+    private func clearAllNonBookmarked() {
+        guard let context = AppDependencies.shared.syncEngine.modelContext else { return }
+        let descriptor = FetchDescriptor<LocalClipboardItem>()
+        if let items = try? context.fetch(descriptor) {
+            for item in items where !item.isBookmarked {
+                context.delete(item)
+            }
+            try? context.save()
         }
     }
     

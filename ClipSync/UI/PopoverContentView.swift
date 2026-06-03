@@ -14,6 +14,7 @@ public struct PopoverContentView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
     @State private var selectedTab: PopoverTab = .local
+    @State private var searchText: String = ""
     
     @Query(sort: \LocalClipboardItem.timestamp, order: .reverse)
     private var localItems: [LocalClipboardItem]
@@ -35,13 +36,36 @@ public struct PopoverContentView: View {
             .padding(.vertical, 8)
             .background(Color(nsColor: .windowBackgroundColor))
             
+            if selectedTab == .local || selectedTab == .bookmark || selectedTab == .shared {
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("Search clipboard...", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                    if !searchText.isEmpty {
+                        Button(action: { searchText = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .cornerRadius(8)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 4)
+            }
+            
             Divider()
             
             // Content
             ScrollView {
                 LazyVStack(spacing: 4) {
                     if selectedTab == .local {
-                        let deviceItems = localItems.filter { $0.isFromThisDevice }
+                        let deviceItems = filteredItems(localItems.filter { $0.isFromThisDevice })
                         if deviceItems.isEmpty {
                             EmptyTabView(
                                 icon: "doc.on.clipboard",
@@ -56,7 +80,7 @@ public struct PopoverContentView: View {
                     } else if selectedTab == .shared {
                         sharedTabContent
                     } else if selectedTab == .bookmark {
-                        let bookmarkedItems = localItems.filter { $0.isBookmarked }
+                        let bookmarkedItems = filteredItems(localItems.filter { $0.isBookmarked })
                         if bookmarkedItems.isEmpty {
                             EmptyTabView(
                                 icon: "star",
@@ -73,6 +97,15 @@ public struct PopoverContentView: View {
                 .padding(.vertical, 8)
                 .padding(.horizontal, 8)
             }
+        }
+    }
+    
+    private func filteredItems(_ items: [LocalClipboardItem]) -> [LocalClipboardItem] {
+        guard !searchText.isEmpty else { return items }
+        let query = searchText.lowercased()
+        return items.filter { item in
+            item.preview.lowercased().contains(query) ||
+            (item.kind == "text" && item.rawData.flatMap({ String(data: $0, encoding: .utf8) })?.lowercased().contains(query) == true)
         }
     }
     
@@ -158,7 +191,7 @@ public struct PopoverContentView: View {
                     .controlSize(.small)
                 }
             } else {
-                let sharedItems = localItems.filter { !$0.isFromThisDevice }
+                let sharedItems = filteredItems(localItems.filter { !$0.isFromThisDevice })
                 if sharedItems.isEmpty {
                     EmptyTabView(
                         icon: "tray",
@@ -189,6 +222,50 @@ struct PopoverRowView: View {
         return item.preview
     }
     
+    private var detectedURL: URL? {
+        guard item.kind == "text" else { return nil }
+        let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text),
+              let scheme = url.scheme,
+              ["http", "https"].contains(scheme.lowercased()),
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
+    
+    private var detectedColor: NSColor? {
+        guard item.kind == "text" else { return nil }
+        let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        if text.hasPrefix("#") {
+            let hex = String(text.dropFirst())
+            if let color = NSColor.fromHex(hex) {
+                return color
+            }
+        }
+        
+        let rgbPattern = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/
+        if let match = text.wholeMatch(of: rgbPattern) {
+            let r = CGFloat(Int(match.1) ?? 0) / 255.0
+            let g = CGFloat(Int(match.2) ?? 0) / 255.0
+            let b = CGFloat(Int(match.3) ?? 0) / 255.0
+            let a = CGFloat(Double(match.4 ?? "1.0") ?? 1.0)
+            return NSColor(red: r, green: g, blue: b, alpha: a)
+        }
+        
+        let hslPattern = /hsla?\(\s*(\d+)\s*,\s*(\d+)%\s*,\s*(\d+)%\s*(?:,\s*([\d.]+))?\s*\)/
+        if let match = text.wholeMatch(of: hslPattern) {
+            let h = CGFloat(Int(match.1) ?? 0) / 360.0
+            let s = CGFloat(Int(match.2) ?? 0) / 100.0
+            let l = CGFloat(Int(match.3) ?? 0) / 100.0
+            let a = CGFloat(Double(match.4 ?? "1.0") ?? 1.0)
+            return NSColor(hue: h, saturation: s, brightness: l, alpha: a)
+        }
+        
+        return nil
+    }
+    
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             // Only show image if present, use thumbnail if available
@@ -217,6 +294,14 @@ struct PopoverRowView: View {
                                 .padding()
                         }
                     }
+            } else if item.kind != "image", let color = detectedColor {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(nsColor: color))
+                    .frame(width: 32, height: 32)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+                    )
             }
             
             VStack(alignment: .leading, spacing: 4) {
@@ -226,10 +311,25 @@ struct PopoverRowView: View {
                     .foregroundColor(.primary)
                     .help(item.kind == "text" ? fullText : "")
                 
+                // URL Preview
+                if let url = detectedURL {
+                    URLPreviewView(url: url)
+                }
+                
                 HStack {
                     Text(item.timestamp, style: .time)
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
+                        
+                    if item.rtfData != nil {
+                        Text("RTF")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.15))
+                            .cornerRadius(3)
+                    }
                     
                     Spacer()
                     
@@ -325,5 +425,103 @@ struct EmptyTabView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
         }
+    }
+}
+
+struct URLPreviewView: View {
+    let url: URL
+    @State private var title: String?
+    @State private var faviconData: Data?
+    
+    var body: some View {
+        HStack(spacing: 8) {
+            // Favicon
+            if let data = faviconData, let nsImage = NSImage(data: data) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .frame(width: 16, height: 16)
+                    .cornerRadius(3)
+            } else {
+                Image(systemName: "globe")
+                    .font(.system(size: 12))
+                    .foregroundColor(.blue)
+                    .frame(width: 16, height: 16)
+            }
+            
+            VStack(alignment: .leading, spacing: 2) {
+                if let title = title {
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .foregroundColor(.primary)
+                }
+                Text(url.host ?? url.absoluteString)
+                    .font(.system(size: 10))
+                    .foregroundColor(.blue)
+                    .lineLimit(1)
+            }
+        }
+        .padding(6)
+        .background(Color.blue.opacity(0.06))
+        .cornerRadius(6)
+        .task {
+            await fetchMetadata()
+        }
+    }
+    
+    private func fetchMetadata() async {
+        // Fetch page title
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 5
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            let (data, _) = try await URLSession.shared.data(for: request)
+            if let html = String(data: data, encoding: .utf8) {
+                // Case-insensitive search for <title>...</title>
+                let lower = html.lowercased()
+                if let startRange = lower.range(of: "<title>"),
+                   let endRange = lower.range(of: "</title>"),
+                   startRange.upperBound <= endRange.lowerBound {
+                    let titleText = String(html[startRange.upperBound..<endRange.lowerBound])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !titleText.isEmpty {
+                        self.title = String(titleText.prefix(80))
+                    }
+                }
+            }
+        } catch {
+            // Network errors are expected (offline, timeout) — silently ignore
+        }
+        
+        // Fetch favicon
+        if let host = url.host,
+           let faviconURL = URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=32") {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: faviconURL)
+                self.faviconData = data
+            } catch {
+                // Silently ignore favicon fetch failures
+            }
+        }
+    }
+}
+
+extension NSColor {
+    static func fromHex(_ hex: String) -> NSColor? {
+        let cleanHex = hex.trimmingCharacters(in: .alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleanHex).scanHexInt64(&int)
+        let r, g, b, a: CGFloat
+        switch cleanHex.count {
+        case 3: // RGB
+            (r, g, b, a) = (CGFloat((int >> 8) * 17) / 255, CGFloat((int >> 4 & 0xF) * 17) / 255, CGFloat((int & 0xF) * 17) / 255, 1)
+        case 6: // RRGGBB
+            (r, g, b, a) = (CGFloat(int >> 16) / 255, CGFloat(int >> 8 & 0xFF) / 255, CGFloat(int & 0xFF) / 255, 1)
+        case 8: // RRGGBBAA
+            (r, g, b, a) = (CGFloat(int >> 24) / 255, CGFloat(int >> 16 & 0xFF) / 255, CGFloat(int >> 8 & 0xFF) / 255, CGFloat(int & 0xFF) / 255)
+        default:
+            return nil
+        }
+        return NSColor(red: r, green: g, blue: b, alpha: a)
     }
 }

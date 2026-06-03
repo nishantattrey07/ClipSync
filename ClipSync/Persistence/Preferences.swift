@@ -39,16 +39,42 @@ public final class Preferences {
         set { defaults.set(newValue, forKey: "isConfigured") }
     }
     
-    public var retentionHours: Int {
-        get {
-            let val = defaults.integer(forKey: "retentionHours")
-            return val > 0 ? val : 24
-        }
-        set { defaults.set(newValue, forKey: "retentionHours") }
+    /// Retention period for text items in seconds. 0 = never auto-delete.
+    public var textRetentionPeriod: TimeInterval {
+        get { defaults.double(forKey: "textRetentionPeriod") }
+        set { defaults.set(newValue, forKey: "textRetentionPeriod") }
+    }
+    
+    /// Retention period for image items in seconds. 0 = never auto-delete.
+    public var imageRetentionPeriod: TimeInterval {
+        get { defaults.double(forKey: "imageRetentionPeriod") }
+        set { defaults.set(newValue, forKey: "imageRetentionPeriod") }
     }
     
     public var autoSyncEnabled: Bool {
         get { defaults.bool(forKey: "autoSyncEnabled") }
         set { defaults.set(newValue, forKey: "autoSyncEnabled") }
+    }
+}
+
+public enum RetentionOption: Double, CaseIterable, Identifiable {
+    case never = 0
+    case oneHour = 3600
+    case sixHours = 21600
+    case twentyFourHours = 86400
+    case sevenDays = 604800
+    case thirtyDays = 2592000
+    
+    public var id: Double { rawValue }
+    
+    public var label: String {
+        switch self {
+        case .never: return "Never"
+        case .oneHour: return "1 Hour"
+        case .sixHours: return "6 Hours"
+        case .twentyFourHours: return "24 Hours"
+        case .sevenDays: return "7 Days"
+        case .thirtyDays: return "30 Days"
+        }
     }
 }

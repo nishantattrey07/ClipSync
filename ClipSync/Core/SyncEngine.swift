@@ -48,12 +48,12 @@ public final class SyncEngine: ObservableObject {
     }
     
     public func startLocalMonitoring() {
-        print("[SyncEngine] startLocalMonitoring called")
+        AppLogger.shared.info("startLocalMonitoring called", category: .clipboard)
         clipboardMonitor.startMonitoring()
     }
     
     public func startRemoteSync() {
-        print("[SyncEngine] startRemoteSync called")
+        AppLogger.shared.info("startRemoteSync called", category: .sync)
         guard !isRunning else { return } // Idempotent start
         isRunning = true
         
@@ -112,7 +112,7 @@ public final class SyncEngine: ObservableObject {
     }
     
     public func stop() {
-        print("[SyncEngine] stop called")
+        AppLogger.shared.info("stop called", category: .sync)
         isRunning = false
         // We explicitly DO NOT stop clipboardMonitor here, because local monitoring should run permanently.
         
@@ -127,25 +127,25 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func handleClipboardChange(_ content: ClipboardContent) {
-        print("[SyncEngine] handleClipboardChange called")
+        AppLogger.shared.debug("handleClipboardChange called", category: .clipboard)
         debounceTask?.cancel()
         debounceTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000) // 300ms debounce
             guard !Task.isCancelled else { 
-                print("[SyncEngine] debounceTask cancelled")
+                AppLogger.shared.debug("debounceTask cancelled", category: .clipboard)
                 return 
             }
             
-            print("[SyncEngine] Proceeding to processOutbound")
+            AppLogger.shared.debug("Proceeding to processOutbound", category: .clipboard)
             await processOutbound(content)
         }
     }
     
     private func processOutbound(_ content: ClipboardContent) async {
-        print("[SyncEngine] processOutbound started")
+        AppLogger.shared.info("processOutbound started", category: .sync)
         
         guard ContentProcessor.isWithinSizeLimit(content) else {
-            print("[SyncEngine] Content too large")
+            AppLogger.shared.warning("Content too large to sync", category: .sync)
             syncStatus = .error("Content too large to sync")
             return
         }
@@ -160,13 +160,15 @@ public final class SyncEngine: ObservableObject {
         var rawData: Data? = nil
         var mimeType: String? = nil
         
+        var rtfData: Data? = nil
         var thumbnailData: Data? = nil
         
         switch content {
-        case .text(let text):
+        case .text(let text, let rtf):
             kindStr = "text"
             previewStr = text.count > 100 ? String(text.prefix(100)) + "..." : text
             rawData = text.data(using: .utf8)
+            rtfData = rtf
         case .image(let data, let mime, let thumb):
             kindStr = "image"
             previewStr = "Copied Image"
@@ -178,9 +180,14 @@ public final class SyncEngine: ObservableObject {
         }
         
         let contentHash: String?
-        if let derivedKeys = AppState.shared.derivedKeys,
-           let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
-            contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
+        if let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
+            if let derivedKeys = AppState.shared.derivedKeys {
+                contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
+            } else {
+                // Local-only fallback: plain SHA256 for dedup purposes
+                let digest = SHA256.hash(data: canonicalBytes)
+                contentHash = digest.map { String(format: "%02x", $0) }.joined()
+            }
         } else {
             contentHash = nil
         }
@@ -196,6 +203,7 @@ public final class SyncEngine: ObservableObject {
             contentHash: contentHash,
             isBookmarked: false,
             rawData: rawData,
+            rtfData: rtfData,
             thumbnailData: thumbnailData,
             mimeType: mimeType
         )
@@ -359,7 +367,7 @@ public final class SyncEngine: ObservableObject {
     public func copyLocalToClipboard(_ item: LocalClipboardItem) {
         activeItemId = item.id
         if item.kind == "text", let rawData = item.rawData, let str = String(data: rawData, encoding: .utf8) {
-            clipboardMonitor.writeToClipboard(.text(str))
+            clipboardMonitor.writeToClipboard(.text(str, rtfData: item.rtfData))
         } else if item.kind == "image", let rawData = item.rawData {
             clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
         }

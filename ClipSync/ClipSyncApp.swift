@@ -21,7 +21,7 @@ class AppDependencies {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
             // Schema migration failed — delete old store and retry
-            print("[AppDependencies] ModelContainer creation failed: \(error). Deleting old store...")
+            AppLogger.shared.error("ModelContainer creation failed, deleting old store", category: .database, error: error)
             let storeURL = modelConfiguration.url
             let fm = FileManager.default
             // Remove the main SQLite file and WAL/SHM sidecars
@@ -51,18 +51,34 @@ class AppDependencies {
             Task { @MainActor in
                 let context = self.modelContainer.mainContext
                 
-                // Check for duplicate (realtime + catch-up can deliver the same item)
+                // Check for duplicate by UUID (realtime + catch-up can deliver the same item)
                 let existingId = localItem.id
                 let existing = try? context.fetch(FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == existingId }))
                 if let existing = existing, !existing.isEmpty {
-                    return // Already exists, skip
+                    AppLogger.shared.debug("Skipping duplicate item (same UUID): \(existingId)", category: .database)
+                    return
+                }
+                
+                // Content-hash dedup: if the same content was just copied, update timestamp instead of inserting
+                if let hash = localItem.contentHash, !hash.isEmpty {
+                    let hashToCheck = hash
+                    let hashMatches = try? context.fetch(
+                        FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.contentHash == hashToCheck })
+                    )
+                    if let match = hashMatches?.first {
+                        // Same content already exists — bump its timestamp and skip insert
+                        match.timestamp = localItem.timestamp
+                        try? context.save()
+                        AppLogger.shared.debug("Dedup: updated timestamp for existing item with same content hash", category: .database)
+                        return
+                    }
                 }
                 
                 context.insert(localItem)
                 do {
                     try context.save()
                 } catch {
-                    print("SwiftData save failed: \(error)")
+                    AppLogger.shared.error("SwiftData save failed", category: .database, error: error)
                 }
                 
                 // Limit to 200 items (excluding bookmarks)
@@ -77,8 +93,55 @@ class AppDependencies {
                         do {
                             try context.save()
                         } catch {
-                            print("SwiftData save failed after cleanup: \(error)")
+                            AppLogger.shared.error("SwiftData save failed after cleanup", category: .database, error: error)
                         }
+                    }
+                }
+                
+                // Time-based retention cleanup
+                let textRetention = Preferences.shared.textRetentionPeriod
+                let imageRetention = Preferences.shared.imageRetentionPeriod
+
+                if textRetention > 0 || imageRetention > 0 {
+                    let allDescriptor = FetchDescriptor<LocalClipboardItem>()
+                    if let allItems = try? context.fetch(allDescriptor) {
+                        let now = Date()
+                        for item in allItems {
+                            guard !item.isBookmarked else { continue }
+                            let age = now.timeIntervalSince(item.timestamp)
+                            if item.kind == "text" && textRetention > 0 && age > textRetention {
+                                context.delete(item)
+                            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
+                                context.delete(item)
+                            }
+                        }
+                        try? context.save()
+                    }
+                }
+            }
+        }
+        
+        // Run retention cleanup every 5 minutes
+        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
+            Task { @MainActor in
+                let context = AppDependencies.shared.modelContainer.mainContext
+                let textRetention = Preferences.shared.textRetentionPeriod
+                let imageRetention = Preferences.shared.imageRetentionPeriod
+
+                if textRetention > 0 || imageRetention > 0 {
+                    let allDescriptor = FetchDescriptor<LocalClipboardItem>()
+                    if let allItems = try? context.fetch(allDescriptor) {
+                        let now = Date()
+                        for item in allItems {
+                            guard !item.isBookmarked else { continue }
+                            let age = now.timeIntervalSince(item.timestamp)
+                            if item.kind == "text" && textRetention > 0 && age > textRetention {
+                                context.delete(item)
+                            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
+                                context.delete(item)
+                            }
+                        }
+                        try? context.save()
                     }
                 }
             }

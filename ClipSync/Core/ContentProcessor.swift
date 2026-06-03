@@ -54,7 +54,8 @@ public final class ContentProcessor {
         
         // ── 3. Fall back to plain text ──
         if let string = pasteboard.string(forType: .string) {
-            return .text(string)
+            let rtfData = pasteboard.data(forType: .rtf) ?? pasteboard.data(forType: .rtfd)
+            return .text(string, rtfData: rtfData)
         }
         
         return .unsupported
@@ -74,7 +75,7 @@ public final class ContentProcessor {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fileSize = attrs[.size] as? UInt64,
               fileSize <= maxFileReadSize else {
-            print("[ContentProcessor] Image file too large or unreadable: \(url.lastPathComponent)")
+            AppLogger.shared.warning("Image file too large or unreadable: \(url.lastPathComponent)", category: .clipboard)
             return nil
         }
         
@@ -83,7 +84,7 @@ public final class ContentProcessor {
         guard let image = NSImage(contentsOf: url),
               let tiffData = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiffData) else {
-            print("[ContentProcessor] Could not load image: \(url.lastPathComponent)")
+            AppLogger.shared.warning("Could not load image: \(url.lastPathComponent)", category: .clipboard)
             return nil
         }
         
@@ -148,7 +149,7 @@ public final class ContentProcessor {
     
     public static func canonicalBytes(for content: ClipboardContent) -> Data? {
         switch content {
-        case .text(let str):
+        case .text(let str, _):
             return str.data(using: .utf8)
         case .image(let data, _, _):
             return data
@@ -159,7 +160,7 @@ public final class ContentProcessor {
     
     public static func isWithinSizeLimit(_ content: ClipboardContent) -> Bool {
         switch content {
-        case .text(let str):
+        case .text(let str, _):
             // Limit text to 5MB
             return str.utf8.count <= 5_000_000
         case .image(let data, _, _):

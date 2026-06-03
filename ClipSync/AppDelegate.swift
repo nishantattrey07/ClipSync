@@ -93,6 +93,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Settings & Instructions", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
+        let clearItem = NSMenuItem(title: "Clear All History", action: #selector(clearAllHistory), keyEquivalent: "")
+        menu.addItem(clearItem)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit ClipSync", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         
         // Use popUp directly — reliable and synchronous, unlike the old
@@ -127,5 +130,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         // Also close popover if it's open
         popover.performClose(nil)
+    }
+    
+    @objc func clearAllHistory() {
+        let alert = NSAlert()
+        alert.messageText = "Clear All Clipboard History?"
+        alert.informativeText = "This will permanently delete all non-bookmarked clipboard items from this device. Bookmarked items will be preserved. This cannot be undone."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Clear All")
+        alert.addButton(withTitle: "Cancel")
+        
+        if alert.runModal() == .alertFirstButtonReturn {
+            guard let container = modelContainer else { return }
+            let context = container.mainContext
+            let descriptor = FetchDescriptor<LocalClipboardItem>()
+            if let items = try? context.fetch(descriptor) {
+                for item in items where !item.isBookmarked {
+                    context.delete(item)
+                }
+                try? context.save()
+            }
+        }
     }
 }

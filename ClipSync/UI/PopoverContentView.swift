@@ -215,14 +215,50 @@ struct PopoverRowView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var isHoveringImage = false
     
-    var fullText: String {
+    // Cached computed values — populated once in .task instead of every render
+    @State private var cachedFullText: String = ""
+    @State private var cachedDetectedURL: URL? = nil
+    @State private var cachedDetectedColor: NSColor? = nil
+    
+    // Static regex patterns — compiled once, not per-render per-row
+    private static let rgbPattern = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/
+    private static let hslPattern = /hsla?\(\s*(\d+)\s*,\s*(\d+)%\s*,\s*(\d+)%\s*(?:,\s*([\d.]+))?\s*\)/
+    
+    /// Proper HSL → RGB conversion (HSL lightness ≠ HSB brightness)
+    private static func hslToNSColor(h: CGFloat, s: CGFloat, l: CGFloat, a: CGFloat) -> NSColor {
+        // If saturation is 0, it's a shade of grey
+        guard s > 0 else {
+            return NSColor(red: l, green: l, blue: l, alpha: a)
+        }
+        
+        let q = l < 0.5 ? l * (1.0 + s) : l + s - l * s
+        let p = 2.0 * l - q
+        
+        func hueToRGB(_ p: CGFloat, _ q: CGFloat, _ t: CGFloat) -> CGFloat {
+            var t = t
+            if t < 0 { t += 1.0 }
+            if t > 1 { t -= 1.0 }
+            if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+            if t < 1.0 / 2.0 { return q }
+            if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+            return p
+        }
+        
+        let r = hueToRGB(p, q, h + 1.0 / 3.0)
+        let g = hueToRGB(p, q, h)
+        let b = hueToRGB(p, q, h - 1.0 / 3.0)
+        
+        return NSColor(red: r, green: g, blue: b, alpha: a)
+    }
+    
+    private static func computeFullText(item: LocalClipboardItem) -> String {
         if item.kind == "text", let data = item.rawData, let text = String(data: data, encoding: .utf8) {
             return text
         }
         return item.preview
     }
     
-    private var detectedURL: URL? {
+    private static func computeDetectedURL(item: LocalClipboardItem) -> URL? {
         guard item.kind == "text" else { return nil }
         let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text),
@@ -234,7 +270,7 @@ struct PopoverRowView: View {
         return url
     }
     
-    private var detectedColor: NSColor? {
+    private static func computeDetectedColor(item: LocalClipboardItem) -> NSColor? {
         guard item.kind == "text" else { return nil }
         let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         
@@ -245,7 +281,6 @@ struct PopoverRowView: View {
             }
         }
         
-        let rgbPattern = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/
         if let match = text.wholeMatch(of: rgbPattern) {
             let r = CGFloat(Int(match.1) ?? 0) / 255.0
             let g = CGFloat(Int(match.2) ?? 0) / 255.0
@@ -254,13 +289,12 @@ struct PopoverRowView: View {
             return NSColor(red: r, green: g, blue: b, alpha: a)
         }
         
-        let hslPattern = /hsla?\(\s*(\d+)\s*,\s*(\d+)%\s*,\s*(\d+)%\s*(?:,\s*([\d.]+))?\s*\)/
         if let match = text.wholeMatch(of: hslPattern) {
             let h = CGFloat(Int(match.1) ?? 0) / 360.0
             let s = CGFloat(Int(match.2) ?? 0) / 100.0
             let l = CGFloat(Int(match.3) ?? 0) / 100.0
             let a = CGFloat(Double(match.4 ?? "1.0") ?? 1.0)
-            return NSColor(hue: h, saturation: s, brightness: l, alpha: a)
+            return hslToNSColor(h: h, s: s, l: l, a: a)
         }
         
         return nil
@@ -294,7 +328,7 @@ struct PopoverRowView: View {
                                 .padding()
                         }
                     }
-            } else if item.kind != "image", let color = detectedColor {
+            } else if item.kind != "image", let color = cachedDetectedColor {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color(nsColor: color))
                     .frame(width: 32, height: 32)
@@ -309,10 +343,10 @@ struct PopoverRowView: View {
                     .font(.system(size: 13))
                     .lineLimit(2)
                     .foregroundColor(.primary)
-                    .help(item.kind == "text" ? fullText : "")
+                    .help(item.kind == "text" ? cachedFullText : "")
                 
                 // URL Preview
-                if let url = detectedURL {
+                if let url = cachedDetectedURL {
                     URLPreviewView(url: url)
                 }
                 
@@ -399,6 +433,12 @@ struct PopoverRowView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             syncEngine.copyLocalToClipboard(item)
+        }
+        .task(id: item.id) {
+            // Compute expensive values once per item, not on every render
+            cachedFullText = Self.computeFullText(item: item)
+            cachedDetectedURL = Self.computeDetectedURL(item: item)
+            cachedDetectedColor = Self.computeDetectedColor(item: item)
         }
     }
 }

@@ -21,12 +21,12 @@ public final class AppState: ObservableObject {
     }
     
     public func checkConfiguration() {
-        print("[AppState] checkConfiguration() called")
+        AppLogger.shared.info("checkConfiguration() called", category: .general)
         if KeychainHelper.shared.supabaseURL != nil,
            KeychainHelper.shared.publishableKey != nil,
            let secret = KeychainHelper.shared.clipboardSecret {
             
-            print("[AppState] Keychain credentials found. Validating...")
+            AppLogger.shared.info("Keychain credentials found. Validating...", category: .general)
             self.state = .connecting
             
             Task {
@@ -44,15 +44,15 @@ public final class AppState: ObservableObject {
                     self.derivedKeys = keys
                     self.state = .configured
                     self.isConnected = true
-                    print("[AppState] Successfully configured and connected.")
+                    AppLogger.shared.info("Successfully configured and connected.", category: .general)
                 } catch {
-                    print("[AppState] Error during initialization: \(error.localizedDescription)")
+                    AppLogger.shared.error("Error during initialization", category: .general, error: error)
                     self.state = .error("Failed to connect: \(error.localizedDescription)")
                     self.isConnected = false
                 }
             }
         } else {
-            print("[AppState] Keychain credentials missing.")
+            AppLogger.shared.info("Keychain credentials missing.", category: .general)
             self.state = .unconfigured
             self.isConnected = false
         }

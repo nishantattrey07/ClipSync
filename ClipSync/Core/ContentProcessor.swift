@@ -132,11 +132,13 @@ public final class ContentProcessor {
         if ratio >= 1.0 { return data }
         
         let newSize = NSSize(width: image.size.width * ratio, height: image.size.height * ratio)
-        let thumbnail = NSImage(size: newSize)
         
-        thumbnail.lockFocus()
-        image.draw(in: NSRect(origin: .zero, size: newSize), from: .zero, operation: .copy, fraction: 1.0)
-        thumbnail.unlockFocus()
+        // Use modern drawing handler instead of deprecated lockFocus/unlockFocus.
+        // This is thread-safe and works off the main thread.
+        let thumbnail = NSImage(size: newSize, flipped: false) { drawRect in
+            image.draw(in: drawRect, from: .zero, operation: .copy, fraction: 1.0)
+            return true
+        }
         
         guard let tiffData = thumbnail.tiffRepresentation,
               let bitmapRep = NSBitmapImageRep(data: tiffData) else {

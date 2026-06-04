@@ -105,6 +105,12 @@ public final class SyncEngine: ObservableObject {
                     self.onLocalItemCopied?(incomingItem)
                 }
                 
+                // Persist the newest item ID for incremental catch-up next time.
+                // Items are sorted by createdAt DESC, so first item is newest.
+                if let newestItem = missedItems.first {
+                    Preferences.shared.lastSeenItemId = newestItem.id.uuidString
+                }
+                
             } catch {
                 syncStatus = .error(error.localizedDescription)
             }
@@ -359,6 +365,9 @@ public final class SyncEngine: ObservableObject {
             
             // Already on @MainActor — call directly
             self.onLocalItemCopied?(incomingItem)
+            
+            // Update catch-up cursor so we don't re-fetch this item on reconnect
+            Preferences.shared.lastSeenItemId = item.id.uuidString
         } catch {
             syncStatus = .error(error.localizedDescription)
         }

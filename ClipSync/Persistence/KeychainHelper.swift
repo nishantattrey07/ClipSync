@@ -75,7 +75,7 @@ public final class KeychainHelper {
                     }
                 }
             } catch {
-                print("[KeychainHelper] Error loading appCredentials: \(error)")
+                AppLogger.shared.error("Error loading appCredentials", category: .general, error: error)
             }
             return AppCredentials()
         }

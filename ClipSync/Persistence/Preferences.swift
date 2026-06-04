@@ -26,7 +26,14 @@ public final class Preferences {
     }
     
     public var deviceId: String {
-        return defaults.string(forKey: "deviceId")!
+        if let existing = defaults.string(forKey: "deviceId") {
+            return existing
+        }
+        // Re-generate if the key was somehow cleared (prevents crash)
+        let newId = UUID().uuidString
+        defaults.set(newId, forKey: "deviceId")
+        AppLogger.shared.warning("deviceId was nil — regenerated: \(newId)", category: .general)
+        return newId
     }
     
     public var deviceName: String {
@@ -54,6 +61,13 @@ public final class Preferences {
     public var autoSyncEnabled: Bool {
         get { defaults.bool(forKey: "autoSyncEnabled") }
         set { defaults.set(newValue, forKey: "autoSyncEnabled") }
+    }
+    
+    /// The UUID of the most recent remote item we've already processed.
+    /// Used by CatchUpManager for incremental fetch instead of re-downloading everything.
+    public var lastSeenItemId: String? {
+        get { defaults.string(forKey: "lastSeenItemId") }
+        set { defaults.set(newValue, forKey: "lastSeenItemId") }
     }
 }
 

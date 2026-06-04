@@ -44,7 +44,7 @@ public final class RealtimeManager: ObservableObject {
                 if let date = fallback.date(from: dateString) {
                     return date
                 }
-                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid date: \\(dateString)")
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid date: \(dateString)")
             }
             
             guard let item = try? action.decodeRecord(as: ClipboardItemRecord.self, decoder: decoder) else {

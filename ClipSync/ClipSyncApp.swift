@@ -12,6 +12,7 @@ import SwiftData
 
 class AppDependencies {
     static let shared = AppDependencies()
+    private var retentionTimer: Timer?
     let appState = AppState.shared
     let syncEngine = SyncEngine()
     let modelContainer: ModelContainer = {
@@ -39,6 +40,9 @@ class AppDependencies {
             do {
                 return try ModelContainer(for: schema, configurations: [modelConfiguration])
             } catch {
+                // This is intentionally a fatalError: if the database can't be created even
+                // after deleting the old store, the app is in an unrecoverable state.
+                // SwiftData requires a valid ModelContainer to function at all.
                 fatalError("Could not create ModelContainer after migration cleanup: \(error)")
             }
         }
@@ -99,52 +103,46 @@ class AppDependencies {
                 }
                 
                 // Time-based retention cleanup
-                let textRetention = Preferences.shared.textRetentionPeriod
-                let imageRetention = Preferences.shared.imageRetentionPeriod
-
-                if textRetention > 0 || imageRetention > 0 {
-                    let allDescriptor = FetchDescriptor<LocalClipboardItem>()
-                    if let allItems = try? context.fetch(allDescriptor) {
-                        let now = Date()
-                        for item in allItems {
-                            guard !item.isBookmarked else { continue }
-                            let age = now.timeIntervalSince(item.timestamp)
-                            if item.kind == "text" && textRetention > 0 && age > textRetention {
-                                context.delete(item)
-                            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
-                                context.delete(item)
-                            }
-                        }
-                        try? context.save()
-                    }
-                }
+                Self.performRetentionCleanup(context: context)
             }
         }
         
         // Run retention cleanup every 5 minutes
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
+        retentionTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
             Task { @MainActor in
                 let context = AppDependencies.shared.modelContainer.mainContext
-                let textRetention = Preferences.shared.textRetentionPeriod
-                let imageRetention = Preferences.shared.imageRetentionPeriod
-
-                if textRetention > 0 || imageRetention > 0 {
-                    let allDescriptor = FetchDescriptor<LocalClipboardItem>()
-                    if let allItems = try? context.fetch(allDescriptor) {
-                        let now = Date()
-                        for item in allItems {
-                            guard !item.isBookmarked else { continue }
-                            let age = now.timeIntervalSince(item.timestamp)
-                            if item.kind == "text" && textRetention > 0 && age > textRetention {
-                                context.delete(item)
-                            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
-                                context.delete(item)
-                            }
-                        }
-                        try? context.save()
-                    }
-                }
+                Self.performRetentionCleanup(context: context)
             }
+        }
+    }
+    
+    /// Shared retention cleanup logic — called both after each item insert
+    /// and on a 5-minute recurring timer.
+    @MainActor
+    static func performRetentionCleanup(context: ModelContext) {
+        let textRetention = Preferences.shared.textRetentionPeriod
+        let imageRetention = Preferences.shared.imageRetentionPeriod
+        
+        guard textRetention > 0 || imageRetention > 0 else { return }
+        
+        let allDescriptor = FetchDescriptor<LocalClipboardItem>()
+        guard let allItems = try? context.fetch(allDescriptor) else { return }
+        
+        let now = Date()
+        var didDelete = false
+        for item in allItems {
+            guard !item.isBookmarked else { continue }
+            let age = now.timeIntervalSince(item.timestamp)
+            if item.kind == "text" && textRetention > 0 && age > textRetention {
+                context.delete(item)
+                didDelete = true
+            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
+                context.delete(item)
+                didDelete = true
+            }
+        }
+        if didDelete {
+            try? context.save()
         }
     }
 }

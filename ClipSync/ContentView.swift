@@ -23,7 +23,7 @@ enum AppTab: String, CaseIterable {
 }
 
 struct ContentView: View {
-    @StateObject private var appState = AppState.shared
+    @ObservedObject private var appState = AppState.shared
     @ObservedObject var syncEngine: SyncEngine
     @Environment(\.openWindow) private var openWindow
     

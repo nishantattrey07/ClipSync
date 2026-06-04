@@ -32,7 +32,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Observe AppState to start remote sync once configured
         AppDependencies.shared.appState.$state
             .receive(on: RunLoop.main)
-            .sink { [weak self] newState in
+            .sink { newState in
                 if newState == .configured {
                     AppDependencies.shared.syncEngine.startRemoteSync()
                 } else if newState == .unconfigured {

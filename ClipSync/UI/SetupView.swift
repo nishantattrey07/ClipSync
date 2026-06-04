@@ -83,6 +83,7 @@ public struct SetupView: View {
                     key: publishableKey.trimmingCharacters(in: .whitespacesAndNewlines),
                     secret: clipboardSecret
                 )
+                isConnecting = false
             } catch {
                 errorMessage = error.localizedDescription
                 isConnecting = false

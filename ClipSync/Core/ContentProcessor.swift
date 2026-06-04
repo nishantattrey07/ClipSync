@@ -30,7 +30,11 @@ public final class ContentProcessor {
                         return imageContent
                     }
                 }
-                // Multiple files or non-image files → fall through to string below
+                
+                // If it's multiple files or a non-image file, return their paths as text
+                // instead of falling through to the default plain text (which is just the filename).
+                let paths = urls.map { $0.path }.joined(separator: "\n")
+                return .text(paths, rtfData: nil)
             }
         }
         

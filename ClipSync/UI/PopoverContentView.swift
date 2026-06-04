@@ -29,7 +29,7 @@ public struct PopoverContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal)
+                .padding(.horizontal, 12)
                 
                 Spacer()
             }
@@ -56,7 +56,8 @@ public struct PopoverContentView: View {
                 .background(Color(nsColor: .controlBackgroundColor))
                 .cornerRadius(8)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 4)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
             }
             
             Divider()

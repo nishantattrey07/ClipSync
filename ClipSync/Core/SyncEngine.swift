@@ -69,7 +69,9 @@ public final class SyncEngine: ObservableObject {
                 let missedItems = try await catchUpManager.catchUp(channelId: channelIdStr, deviceId: deviceId)
                 
                 for item in missedItems {
-                    if item.deviceId == deviceId { continue }
+                    // Don't filter by deviceId here — if the user cleared local data,
+                    // they need to re-download their own previously uploaded items too.
+                    // UUID dedup in onLocalItemCopied prevents duplicates.
                     
                     var preview = item.kind == "text" ? "Received Text" : "Received Image"
                     var rawData: Data? = nil

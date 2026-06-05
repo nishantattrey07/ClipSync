@@ -47,7 +47,7 @@ public struct InstructionsView: View {
                     as $$
                       select * from public.clipboard_items
                       where channel_id = p_channel_id
-                      and (p_after_id is null or created_at < (select created_at from public.clipboard_items where id = p_after_id))
+                      and (p_after_id is null or created_at > (select created_at from public.clipboard_items where id = p_after_id))
                       order by created_at desc
                       limit p_limit;
                     $$;

@@ -8,6 +8,62 @@
 import SwiftData
 import SwiftUI
 
+enum ClipboardHistoryStore {
+    @MainActor
+    static func clearAllNonBookmarked(context: ModelContext) {
+        let descriptor = FetchDescriptor<LocalClipboardItem>(
+            predicate: #Predicate { !$0.isBookmarked }
+        )
+        deleteItems(matching: descriptor, context: context, logMessage: "Failed to clear clipboard history")
+    }
+
+    @MainActor
+    static func performRetentionCleanup(context: ModelContext) {
+        let textRetention = Preferences.shared.textRetentionPeriod
+        let imageRetention = Preferences.shared.imageRetentionPeriod
+
+        guard textRetention > 0 || imageRetention > 0 else { return }
+
+        if textRetention > 0 {
+            let cutoff = Date().addingTimeInterval(-textRetention)
+            let descriptor = FetchDescriptor<LocalClipboardItem>(
+                predicate: #Predicate { item in
+                    !item.isBookmarked && item.kind == "text" && item.timestamp < cutoff
+                }
+            )
+            deleteItems(matching: descriptor, context: context, logMessage: "Failed to delete expired text items")
+        }
+
+        if imageRetention > 0 {
+            let cutoff = Date().addingTimeInterval(-imageRetention)
+            let descriptor = FetchDescriptor<LocalClipboardItem>(
+                predicate: #Predicate { item in
+                    !item.isBookmarked && item.kind == "image" && item.timestamp < cutoff
+                }
+            )
+            deleteItems(matching: descriptor, context: context, logMessage: "Failed to delete expired image items")
+        }
+    }
+
+    @MainActor
+    private static func deleteItems(
+        matching descriptor: FetchDescriptor<LocalClipboardItem>,
+        context: ModelContext,
+        logMessage: String
+    ) {
+        do {
+            let items = try context.fetch(descriptor)
+            guard !items.isEmpty else { return }
+            for item in items {
+                context.delete(item)
+            }
+            try context.save()
+        } catch {
+            AppLogger.shared.error(logMessage, category: .database, error: error)
+        }
+    }
+}
+
 class AppDependencies {
     static let shared = AppDependencies()
     private var retentionTimer: Timer?
@@ -129,7 +185,7 @@ class AppDependencies {
                 }
 
                 // Time-based retention cleanup
-                Self.performRetentionCleanup(context: context)
+                ClipboardHistoryStore.performRetentionCleanup(context: context)
             }
         }
 
@@ -137,44 +193,7 @@ class AppDependencies {
         retentionTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
             Task { @MainActor in
                 let context = AppDependencies.shared.modelContainer.mainContext
-                Self.performRetentionCleanup(context: context)
-            }
-        }
-    }
-
-    /// Shared retention cleanup logic — called both after each item insert
-    /// and on a 5-minute recurring timer.
-    @MainActor
-    static func performRetentionCleanup(context: ModelContext) {
-        let textRetention = Preferences.shared.textRetentionPeriod
-        let imageRetention = Preferences.shared.imageRetentionPeriod
-
-        guard textRetention > 0 || imageRetention > 0 else { return }
-
-        let allDescriptor = FetchDescriptor<LocalClipboardItem>()
-        guard let allItems = try? context.fetch(allDescriptor) else { return }
-
-        let now = Date()
-        var didDelete = false
-        for item in allItems {
-            guard !item.isBookmarked else { continue }
-            let age = now.timeIntervalSince(item.timestamp)
-            if item.kind == "text" && textRetention > 0 && age > textRetention {
-                context.delete(item)
-                didDelete = true
-            } else if item.kind == "image" && imageRetention > 0 && age > imageRetention {
-                context.delete(item)
-                didDelete = true
-            }
-        }
-        if didDelete {
-            do {
-                try context.save()
-            } catch {
-                AppLogger.shared.error(
-                    "SwiftData save failed after retention cleanup",
-                    category: .database,
-                    error: error)
+                ClipboardHistoryStore.performRetentionCleanup(context: context)
             }
         }
     }

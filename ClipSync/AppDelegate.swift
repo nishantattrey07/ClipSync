@@ -170,18 +170,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         if alert.runModal() == .alertFirstButtonReturn {
             guard let container = modelContainer else { return }
-            let context = container.mainContext
-            let descriptor = FetchDescriptor<LocalClipboardItem>()
-            if let items = try? context.fetch(descriptor) {
-                for item in items where !item.isBookmarked {
-                    context.delete(item)
-                }
-                do {
-                    try context.save()
-                } catch {
-                    AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
-                }
-            }
+            ClipboardHistoryStore.clearAllNonBookmarked(context: container.mainContext)
         }
     }
 

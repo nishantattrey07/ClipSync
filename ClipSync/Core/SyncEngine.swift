@@ -49,6 +49,12 @@ public final class SyncEngine: ObservableObject {
                 await self?.handleIncomingItem(item)
             }
         }
+        
+        realtimeManager.onReconnected = { [weak self] in
+            Task { @MainActor in
+                await self?.catchUpAfterReconnect()
+            }
+        }
     }
     
     public func startLocalMonitoring() {
@@ -67,55 +73,7 @@ public final class SyncEngine: ObservableObject {
         Task {
             do {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
-                
-                // Do a catch up
-                let deviceId = Preferences.shared.deviceId
-                let missedItems = try await catchUpManager.catchUp(channelId: channelIdStr, deviceId: deviceId)
-                
-                for item in missedItems {
-                    // Don't filter by deviceId here — if the user cleared local data,
-                    // they need to re-download their own previously uploaded items too.
-                    // UUID dedup in onLocalItemCopied prevents duplicates.
-                    
-                    var preview = item.kind == "text" ? "Received Text" : "Received Image"
-                    var rawData: Data? = nil
-                    var rawText: String? = nil
-                    
-                    if item.kind == "text", let ciphertext = item.ciphertext,
-                       let encryptedData = Data(base64Encoded: ciphertext),
-                       let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
-                       let decryptedText = String(data: decryptedData, encoding: .utf8) {
-                        preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
-                        rawText = decryptedText
-                    } else if item.kind == "image", let imageUrl = item.imageUrl {
-                        if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
-                           let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
-                            rawData = decryptedData
-                        }
-                    }
-                    
-                    let incomingItem = LocalClipboardItem(
-                        id: item.id,
-                        kind: item.kind,
-                        preview: preview,
-                        sourceDevice: item.deviceId,
-                        timestamp: item.createdAt,
-                        isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
-                        syncState: "synced",
-                        isBookmarked: false,
-                        rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
-                        mimeType: item.metadata
-                    )
-                    
-                    // Already on @MainActor — call directly
-                    self.onLocalItemCopied?(incomingItem)
-                }
-                
-                // Persist the newest item ID for incremental catch-up next time.
-                // Items are sorted by createdAt DESC, so first item is newest.
-                if let newestItem = missedItems.first {
-                    saveCursor(for: newestItem)
-                }
+                try await catchUpAndStoreMissedItems(channelId: channelIdStr, derivedKeys: derivedKeys)
                 
             } catch {
                 syncStatus = .error(error.localizedDescription)
@@ -150,6 +108,62 @@ public final class SyncEngine: ObservableObject {
             
             AppLogger.shared.debug("Proceeding to processOutbound", category: .clipboard)
             await processOutbound(content)
+        }
+    }
+    
+    private func catchUpAfterReconnect() async {
+        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        
+        do {
+            try await catchUpAndStoreMissedItems(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
+        } catch {
+            syncStatus = .error(error.localizedDescription)
+        }
+    }
+    
+    private func catchUpAndStoreMissedItems(channelId: String, derivedKeys: DerivedKeys) async throws {
+        let deviceId = Preferences.shared.deviceId
+        let missedItems = try await catchUpManager.catchUp(channelId: channelId, deviceId: deviceId)
+        
+        for item in missedItems {
+            // Don't filter by deviceId here. If the user cleared local data,
+            // they need to re-download their own previously uploaded items too.
+            var preview = item.kind == "text" ? "Received Text" : "Received Image"
+            var rawData: Data? = nil
+            var rawText: String? = nil
+            
+            if item.kind == "text", let ciphertext = item.ciphertext,
+               let encryptedData = Data(base64Encoded: ciphertext),
+               let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
+               let decryptedText = String(data: decryptedData, encoding: .utf8) {
+                preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
+                rawText = decryptedText
+            } else if item.kind == "image", let imageUrl = item.imageUrl {
+                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
+                    rawData = decryptedData
+                }
+            }
+            
+            let incomingItem = LocalClipboardItem(
+                id: item.id,
+                kind: item.kind,
+                preview: preview,
+                sourceDevice: item.deviceId,
+                timestamp: item.createdAt,
+                isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
+                syncState: "synced",
+                isBookmarked: false,
+                rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                mimeType: item.metadata
+            )
+            
+            self.onLocalItemCopied?(incomingItem)
+        }
+        
+        // Items are sorted by createdAt DESC, so first item is newest.
+        if let newestItem = missedItems.first {
+            saveCursor(for: newestItem)
         }
     }
     

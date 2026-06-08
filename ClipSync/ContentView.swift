@@ -107,7 +107,9 @@ struct ContentView: View {
             .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
                 Button("Cancel", role: .cancel) {}
                 Button("Clear All", role: .destructive) {
-                    clearAllNonBookmarked()
+                    ClipboardHistoryStore.clearAllNonBookmarked(
+                        context: AppDependencies.shared.modelContainer.mainContext
+                    )
                 }
             } message: {
                 Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
@@ -135,7 +137,7 @@ struct ContentView: View {
                 case .instructions:
                     InstructionsView()
                 case .settings:
-                    SettingsView()
+                    SettingsView(syncEngine: syncEngine)
                         .environmentObject(appState)
                 }
             }
@@ -148,23 +150,6 @@ struct ContentView: View {
                 selectedTab = .instructions
             } else if case .error = appState.state {
                 selectedTab = .settings
-            } else if !appState.isConnected && appState.state != .connecting {
-                selectedTab = .settings
-            }
-        }
-    }
-    
-    private func clearAllNonBookmarked() {
-        let context = AppDependencies.shared.modelContainer.mainContext
-        let descriptor = SwiftData.FetchDescriptor<LocalClipboardItem>()
-        if let items = try? context.fetch(descriptor) {
-            for item in items where !item.isBookmarked {
-                context.delete(item)
-            }
-            do {
-                try context.save()
-            } catch {
-                AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
             }
         }
     }

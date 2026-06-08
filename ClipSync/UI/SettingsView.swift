@@ -9,7 +9,7 @@ enum RestoreScope: String, CaseIterable {
 
 public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
-    @ObservedObject private var syncEngine = AppDependencies.shared.syncEngine
+    @ObservedObject private var syncEngine: SyncEngine
     @State private var showClearConfirmation = false
     @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
     @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
@@ -17,6 +17,10 @@ public struct SettingsView: View {
     @State private var restoreScope: RestoreScope = .last50
     @State private var isRestoring = false
     @State private var restoreResult: String?
+
+    public init(syncEngine: SyncEngine) {
+        self.syncEngine = syncEngine
+    }
     
     public var body: some View {
         let url = KeychainHelper.shared.supabaseURL ?? "Not configured"
@@ -230,25 +234,12 @@ public struct SettingsView: View {
         .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Clear All", role: .destructive) {
-                clearAllNonBookmarked()
+                if let context = syncEngine.modelContext {
+                    ClipboardHistoryStore.clearAllNonBookmarked(context: context)
+                }
             }
         } message: {
             Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
-        }
-    }
-    
-    private func clearAllNonBookmarked() {
-        guard let context = AppDependencies.shared.syncEngine.modelContext else { return }
-        let descriptor = FetchDescriptor<LocalClipboardItem>()
-        if let items = try? context.fetch(descriptor) {
-            for item in items where !item.isBookmarked {
-                context.delete(item)
-            }
-            do {
-                try context.save()
-            } catch {
-                AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
-            }
         }
     }
     

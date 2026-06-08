@@ -1,1 +1,0 @@
-// HistoryView is deprecated.

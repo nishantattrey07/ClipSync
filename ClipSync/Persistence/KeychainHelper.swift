@@ -13,13 +13,26 @@ public final class KeychainHelper {
         
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: key,
-            kSecValueData as String: data
+            kSecAttrAccount as String: key
         ]
         
-        SecItemDelete(query as CFDictionary)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainError.unhandledError(status: updateStatus)
+        }
         
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw KeychainError.unhandledError(status: status)
         }
@@ -121,6 +134,24 @@ public final class KeychainHelper {
             creds.cachedDerivedKeys = newValue
             credentials = creds 
         }
+    }
+    
+    /// Reads credentials once, applies all mutations in the block, and writes once.
+    /// Use this instead of setting multiple properties sequentially to avoid
+    /// redundant keychain reads and writes.
+    ///
+    /// Example:
+    /// ```
+    /// KeychainHelper.shared.batchUpdate { creds in
+    ///     creds.supabaseURL = url
+    ///     creds.publishableKey = key
+    ///     creds.clipboardSecret = secret
+    /// }
+    /// ```
+    public func batchUpdate(_ block: (inout AppCredentials) -> Void) {
+        var creds = credentials
+        block(&creds)
+        credentials = creds
     }
 }
 

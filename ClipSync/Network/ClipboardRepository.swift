@@ -20,7 +20,8 @@ public final class ClipboardRepository {
         kind: String,
         ciphertext: String?,
         imageUrl: String?,
-        metadata: String?
+        metadata: String?,
+        deviceName: String?
     ) async throws {
         struct InsertParams: Encodable {
             let p_id: UUID
@@ -30,6 +31,7 @@ public final class ClipboardRepository {
             let p_ciphertext: String?
             let p_image_url: String?
             let p_metadata: String?
+            let p_device_name: String?
         }
         
         let params = InsertParams(
@@ -39,7 +41,8 @@ public final class ClipboardRepository {
             p_kind: kind,
             p_ciphertext: ciphertext,
             p_image_url: imageUrl,
-            p_metadata: metadata
+            p_metadata: metadata,
+            p_device_name: deviceName
         )
         
         try await getClient().rpc("insert_clipboard_item", params: params).execute()
@@ -63,6 +66,41 @@ public final class ClipboardRepository {
         )
         
         let response = try await getClient().rpc("get_clipboard_items", params: params).execute()
+        let data = response.data
+        let items = try JSONDecoder().decode([ClipboardItemRecord].self, from: data)
+        return items
+    }
+    
+    public func fetchCloudItems(
+        channelId: String,
+        limit: Int = 50,
+        beforeTimestamp: Date? = nil,
+        deviceId: String? = nil
+    ) async throws -> [ClipboardItemRecord] {
+        struct FetchParams: Encodable {
+            let p_channel_id: String
+            let p_limit: Int
+            let p_before_timestamp: String?
+            let p_device_id: String?
+        }
+        
+        let timestampStr: String?
+        if let ts = beforeTimestamp {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            timestampStr = formatter.string(from: ts)
+        } else {
+            timestampStr = nil
+        }
+        
+        let params = FetchParams(
+            p_channel_id: channelId,
+            p_limit: limit,
+            p_before_timestamp: timestampStr,
+            p_device_id: deviceId
+        )
+        
+        let response = try await getClient().rpc("get_clipboard_items_paginated", params: params).execute()
         let data = response.data
         let items = try JSONDecoder().decode([ClipboardItemRecord].self, from: data)
         return items
@@ -98,6 +136,7 @@ public struct ClipboardItemRecord: Decodable {
     public let ciphertext: String?
     public let imageUrl: String?
     public let metadata: String?
+    public let deviceName: String?
     public let createdAt: Date
     
     enum CodingKeys: String, CodingKey {
@@ -108,6 +147,7 @@ public struct ClipboardItemRecord: Decodable {
         case ciphertext
         case imageUrl = "image_url"
         case metadata
+        case deviceName = "device_name"
         case createdAtString = "created_at"
     }
     
@@ -120,6 +160,7 @@ public struct ClipboardItemRecord: Decodable {
         ciphertext = try container.decodeIfPresent(String.self, forKey: .ciphertext)
         imageUrl = try container.decodeIfPresent(String.self, forKey: .imageUrl)
         metadata = try container.decodeIfPresent(String.self, forKey: .metadata)
+        deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
         
         let dateString = try container.decode(String.self, forKey: .createdAtString)
         let formatter = ISO8601DateFormatter()

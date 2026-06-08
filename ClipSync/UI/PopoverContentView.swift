@@ -192,18 +192,7 @@ public struct PopoverContentView: View {
                     .controlSize(.small)
                 }
             } else {
-                let sharedItems = filteredItems(localItems.filter { !$0.isFromThisDevice })
-                if sharedItems.isEmpty {
-                    EmptyTabView(
-                        icon: "tray",
-                        title: "No shared items yet",
-                        subtitle: "Items shared from other devices will appear here."
-                    )
-                } else {
-                    ForEach(sharedItems) { item in
-                        PopoverRowView(item: item, syncEngine: syncEngine)
-                    }
-                }
+                CloudSharedTabView(syncEngine: syncEngine, searchText: $searchText)
             }
         }
     }
@@ -373,7 +362,11 @@ struct PopoverRowView: View {
                         // Bookmark Button
                         Button(action: {
                             item.isBookmarked.toggle()
-                            try? modelContext.save()
+                            do {
+                                try modelContext.save()
+                            } catch {
+                                AppLogger.shared.error("Failed to update bookmark", category: .database, error: error)
+                            }
                         }) {
                             Image(systemName: item.isBookmarked ? "star.fill" : "star")
                                 .foregroundColor(item.isBookmarked ? .yellow : .secondary)
@@ -413,7 +406,11 @@ struct PopoverRowView: View {
                             // Re-fetch safely before delete
                             if let freshItem = try? modelContext.fetch(FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })).first {
                                 modelContext.delete(freshItem)
-                                try? modelContext.save()
+                                do {
+                                    try modelContext.save()
+                                } catch {
+                                    AppLogger.shared.error("Failed to delete clipboard item", category: .database, error: error)
+                                }
                             }
                         }) {
                             Image(systemName: "trash")
@@ -440,6 +437,265 @@ struct PopoverRowView: View {
             cachedFullText = Self.computeFullText(item: item)
             cachedDetectedURL = Self.computeDetectedURL(item: item)
             cachedDetectedColor = Self.computeDetectedColor(item: item)
+        }
+    }
+}
+
+// Cloud Shared Tab — fetches from Supabase with device filter + pagination
+struct CloudSharedTabView: View {
+    @ObservedObject var syncEngine: SyncEngine
+    @Binding var searchText: String
+    
+    @State private var cloudItems: [SyncEngine.CloudItem] = []
+    @State private var isLoading = false
+    @State private var hasMoreItems = true
+    @State private var errorMessage: String?
+    @State private var selectedDeviceFilter: String = "all"
+    @State private var knownDevices: [(id: String, name: String)] = []
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Device filter
+            if !knownDevices.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Picker("", selection: $selectedDeviceFilter) {
+                        Text("All Devices").tag("all")
+                        ForEach(knownDevices, id: \.id) { device in
+                            Text(device.name).tag(device.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity)
+                    .controlSize(.small)
+                    
+                    Button(action: { loadItems(refresh: true) }) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 4)
+            }
+            
+            if isLoading && cloudItems.isEmpty {
+                VStack(spacing: 12) {
+                    Spacer().frame(height: 60)
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("Loading cloud items...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            } else if let error = errorMessage, cloudItems.isEmpty {
+                VStack(spacing: 12) {
+                    Spacer().frame(height: 40)
+                    Image(systemName: "exclamationmark.icloud")
+                        .font(.system(size: 32))
+                        .foregroundColor(.orange)
+                    Text("Failed to load")
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                    Button("Retry") { loadItems(refresh: true) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            } else if filteredCloudItems.isEmpty {
+                EmptyTabView(
+                    icon: "icloud.slash",
+                    title: "No cloud items",
+                    subtitle: "Items synced to Supabase will appear here."
+                )
+            } else {
+                ForEach(filteredCloudItems) { item in
+                    CloudRowView(item: item, syncEngine: syncEngine)
+                }
+                
+                if hasMoreItems && !isLoading {
+                    Button(action: { loadMore() }) {
+                        HStack {
+                            Image(systemName: "arrow.down.circle")
+                            Text("Load More")
+                        }
+                        .font(.system(size: 12))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.top, 4)
+                } else if isLoading {
+                    HStack {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Loading...")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+        .task {
+            loadItems(refresh: true)
+        }
+        .onChange(of: selectedDeviceFilter) { _, _ in
+            loadItems(refresh: true)
+        }
+    }
+    
+    private var filteredCloudItems: [SyncEngine.CloudItem] {
+        guard !searchText.isEmpty else { return cloudItems }
+        let query = searchText.lowercased()
+        return cloudItems.filter { item in
+            item.preview.lowercased().contains(query)
+        }
+    }
+    
+    private func loadItems(refresh: Bool) {
+        isLoading = true
+        errorMessage = nil
+        if refresh {
+            cloudItems = []
+            hasMoreItems = true
+        }
+        
+        Task {
+            do {
+                let deviceFilter = selectedDeviceFilter == "all" ? nil : selectedDeviceFilter
+                let items = try await syncEngine.fetchCloudItemsForUI(
+                    limit: 50,
+                    beforeTimestamp: nil,
+                    deviceFilter: deviceFilter
+                )
+                cloudItems = items
+                hasMoreItems = items.count >= 50
+                
+                // Build device list from fetched items
+                var deviceMap: [String: String] = [:]
+                for item in items {
+                    if deviceMap[item.deviceId] == nil {
+                        deviceMap[item.deviceId] = item.deviceName ?? String(item.deviceId.prefix(8))
+                    }
+                }
+                knownDevices = deviceMap.map { (id: $0.key, name: $0.value) }
+                    .sorted { $0.name < $1.name }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+    
+    private func loadMore() {
+        guard let lastItem = cloudItems.last else { return }
+        isLoading = true
+        
+        Task {
+            do {
+                let deviceFilter = selectedDeviceFilter == "all" ? nil : selectedDeviceFilter
+                let moreItems = try await syncEngine.fetchCloudItemsForUI(
+                    limit: 50,
+                    beforeTimestamp: lastItem.timestamp,
+                    deviceFilter: deviceFilter
+                )
+                cloudItems.append(contentsOf: moreItems)
+                hasMoreItems = moreItems.count >= 50
+                
+                // Update device list
+                for item in moreItems {
+                    if !knownDevices.contains(where: { $0.id == item.deviceId }) {
+                        knownDevices.append((id: item.deviceId, name: item.deviceName ?? String(item.deviceId.prefix(8))))
+                    }
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isLoading = false
+        }
+    }
+}
+
+// Cloud Item Row
+struct CloudRowView: View {
+    let item: SyncEngine.CloudItem
+    @ObservedObject var syncEngine: SyncEngine
+    @State private var isHoveringImage = false
+    
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            // Thumbnail for images
+            if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 32, height: 32)
+                    .cornerRadius(6)
+                    .clipped()
+                    .onHover { hovering in isHoveringImage = hovering }
+                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
+                        if let fullData = item.rawData, let fullImage = NSImage(data: fullData) {
+                            Image(nsImage: fullImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: 400, maxHeight: 400)
+                                .padding()
+                        }
+                    }
+            }
+            
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.preview)
+                    .font(.system(size: 13))
+                    .lineLimit(2)
+                    .foregroundColor(.primary)
+                
+                HStack {
+                    Text(item.timestamp, style: .time)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    
+                    // Device label
+                    Text(item.deviceName ?? String(item.deviceId.prefix(8)))
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.cyan.opacity(0.12))
+                        .cornerRadius(3)
+                    
+                    Spacer()
+                    
+                    HStack(spacing: 4) {
+                        // Download to local
+                        Button(action: {
+                            syncEngine.downloadCloudItemToLocal(item)
+                        }) {
+                            Image(systemName: "arrow.down.to.line")
+                                .foregroundColor(.blue)
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Save to local history")
+                    }
+                    .onTapGesture {}
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .cornerRadius(8)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            syncEngine.copyCloudItemToClipboard(item)
         }
     }
 }
@@ -471,31 +727,15 @@ struct EmptyTabView: View {
 
 struct URLPreviewView: View {
     let url: URL
-    @State private var title: String?
-    @State private var faviconData: Data?
     
     var body: some View {
         HStack(spacing: 8) {
-            // Favicon
-            if let data = faviconData, let nsImage = NSImage(data: data) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .frame(width: 16, height: 16)
-                    .cornerRadius(3)
-            } else {
-                Image(systemName: "globe")
-                    .font(.system(size: 12))
-                    .foregroundColor(.blue)
-                    .frame(width: 16, height: 16)
-            }
+            Image(systemName: "globe")
+                .font(.system(size: 12))
+                .foregroundColor(.blue)
+                .frame(width: 16, height: 16)
             
             VStack(alignment: .leading, spacing: 2) {
-                if let title = title {
-                    Text(title)
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                        .foregroundColor(.primary)
-                }
                 Text(url.host ?? url.absoluteString)
                     .font(.system(size: 10))
                     .foregroundColor(.blue)
@@ -505,45 +745,6 @@ struct URLPreviewView: View {
         .padding(6)
         .background(Color.blue.opacity(0.06))
         .cornerRadius(6)
-        .task {
-            await fetchMetadata()
-        }
-    }
-    
-    private func fetchMetadata() async {
-        // Fetch page title
-        do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 5
-            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await URLSession.shared.data(for: request)
-            if let html = String(data: data, encoding: .utf8) {
-                // Case-insensitive search for <title>...</title>
-                let lower = html.lowercased()
-                if let startRange = lower.range(of: "<title>"),
-                   let endRange = lower.range(of: "</title>"),
-                   startRange.upperBound <= endRange.lowerBound {
-                    let titleText = String(html[startRange.upperBound..<endRange.lowerBound])
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !titleText.isEmpty {
-                        self.title = String(titleText.prefix(80))
-                    }
-                }
-            }
-        } catch {
-            // Network errors are expected (offline, timeout) — silently ignore
-        }
-        
-        // Fetch favicon
-        if let host = url.host,
-           let faviconURL = URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=32") {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: faviconURL)
-                self.faviconData = data
-            } catch {
-                // Silently ignore favicon fetch failures
-            }
-        }
     }
 }
 

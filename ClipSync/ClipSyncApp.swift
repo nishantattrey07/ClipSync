@@ -43,6 +43,7 @@ class AppDependencies {
             // CRITICAL: Since we wiped the local DB, we must reset the catch-up cursor so it
             // redownloads recent history from Supabase instead of thinking it's up to date.
             Preferences.shared.lastSeenItemId = nil
+            SyncCursorStore.shared.clear()
 
             do {
                 return try ModelContainer(for: schema, configurations: [modelConfiguration])
@@ -83,7 +84,14 @@ class AppDependencies {
                     if let match = hashMatches?.first {
                         // Same content already exists — bump its timestamp and skip insert
                         match.timestamp = localItem.timestamp
-                        try? context.save()
+                        do {
+                            try context.save()
+                        } catch {
+                            AppLogger.shared.error(
+                                "SwiftData save failed after dedup timestamp update",
+                                category: .database,
+                                error: error)
+                        }
                         AppLogger.shared.debug(
                             "Dedup: updated timestamp for existing item with same content hash",
                             category: .database)
@@ -160,7 +168,14 @@ class AppDependencies {
             }
         }
         if didDelete {
-            try? context.save()
+            do {
+                try context.save()
+            } catch {
+                AppLogger.shared.error(
+                    "SwiftData save failed after retention cleanup",
+                    category: .database,
+                    error: error)
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ public final class AppState: ObservableObject {
     }
 
     @Published public var state: State = .unconfigured
+    private var configurationTask: Task<Void, Never>?
     @Published public var derivedKeys: DerivedKeys?
     @Published public var isConnected = false
 
@@ -29,14 +30,23 @@ public final class AppState: ObservableObject {
             AppLogger.shared.info("Keychain credentials found. Validating...", category: .general)
             self.state = .connecting
             
-            Task {
+            configurationTask?.cancel()
+            configurationTask = Task {
                 do {
                     try SupabaseManager.shared.initialize()
+                    guard !Task.isCancelled else { return }
                     
                     // Validate connection before marking as connected
                     let validation = try await SupabaseManager.shared.validate()
+                    guard !Task.isCancelled else { return }
                     guard validation.isFullyValid else {
-                        throw NSError(domain: "ValidationFailed", code: 1, userInfo: [NSLocalizedDescriptionKey: "Supabase validation failed. Check DB setup."])
+                        throw NSError(
+                            domain: "ValidationFailed",
+                            code: 1,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "Supabase validation failed: \(validation.failureDescription)."
+                            ]
+                        )
                     }
                     
                     let keys = try KeyDerivation.deriveKeys(from: secret)
@@ -61,10 +71,12 @@ public final class AppState: ObservableObject {
     public func configure(url: String, key: String, secret: String) async throws {
         self.state = .connecting
         
-        // 1. Save to Keychain
-        KeychainHelper.shared.supabaseURL = url
-        KeychainHelper.shared.publishableKey = key
-        KeychainHelper.shared.clipboardSecret = secret
+        // 1. Save to Keychain in a single read/write cycle
+        KeychainHelper.shared.batchUpdate { credentials in
+            credentials.supabaseURL = url
+            credentials.publishableKey = key
+            credentials.clipboardSecret = secret
+        }
         
         do {
             // 2. Initialize Supabase
@@ -73,7 +85,13 @@ public final class AppState: ObservableObject {
             // 3. Validate
             let validation = try await SupabaseManager.shared.validate()
             guard validation.isFullyValid else {
-                throw NSError(domain: "ValidationFailed", code: 1, userInfo: [NSLocalizedDescriptionKey: "Supabase validation failed. Please check your credentials and database setup."])
+                throw NSError(
+                    domain: "ValidationFailed",
+                    code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Supabase validation failed: \(validation.failureDescription)."
+                    ]
+                )
             }
             
             // 4. Derive keys
@@ -91,10 +109,14 @@ public final class AppState: ObservableObject {
     }
 
     public func reset() {
-        KeychainHelper.shared.supabaseURL = nil
-        KeychainHelper.shared.publishableKey = nil
-        KeychainHelper.shared.clipboardSecret = nil
-        KeychainHelper.shared.cachedDerivedKeys = nil
+        configurationTask?.cancel()
+        configurationTask = nil
+        KeychainHelper.shared.batchUpdate { credentials in
+            credentials.supabaseURL = nil
+            credentials.publishableKey = nil
+            credentials.clipboardSecret = nil
+            credentials.cachedDerivedKeys = nil
+        }
         
         Preferences.shared.isConfigured = false
         self.derivedKeys = nil

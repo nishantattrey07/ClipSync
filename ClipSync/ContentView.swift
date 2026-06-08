@@ -161,7 +161,11 @@ struct ContentView: View {
             for item in items where !item.isBookmarked {
                 context.delete(item)
             }
-            try? context.save()
+            do {
+                try context.save()
+            } catch {
+                AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
+            }
         }
     }
 }

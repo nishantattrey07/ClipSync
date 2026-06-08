@@ -25,6 +25,10 @@ public final class SyncEngine: ObservableObject {
     
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     private var debounceTask: Task<Void, Never>?
+    
+    /// Retry configuration for failed uploads
+    private static let maxRetryAttempts = 3
+    private static let baseRetryDelay: UInt64 = 2_000_000_000 // 2 seconds
     private var isRunning = false
     
     struct UploadSnapshot {
@@ -96,7 +100,7 @@ public final class SyncEngine: ObservableObject {
                         preview: preview,
                         sourceDevice: item.deviceId,
                         timestamp: item.createdAt,
-                        isFromThisDevice: false,
+                        isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
                         syncState: "synced",
                         isBookmarked: false,
                         rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
@@ -110,7 +114,7 @@ public final class SyncEngine: ObservableObject {
                 // Persist the newest item ID for incremental catch-up next time.
                 // Items are sorted by createdAt DESC, so first item is newest.
                 if let newestItem = missedItems.first {
-                    Preferences.shared.lastSeenItemId = newestItem.id.uuidString
+                    saveCursor(for: newestItem)
                 }
                 
             } catch {
@@ -243,7 +247,7 @@ public final class SyncEngine: ObservableObject {
         
         item.syncState = "syncing"
         item.syncError = nil
-        try? context.save()
+        saveContext(context, message: "Failed to mark item as syncing")
         
         syncStatus = .sending
         
@@ -257,56 +261,79 @@ public final class SyncEngine: ObservableObject {
         
         let channelId = derivedKeys.channelId
         let encryptionKey = derivedKeys.encryptionKey
+        let deviceName = Host.current().localizedName ?? Preferences.shared.deviceName
         
         let task = Task {
-            do {
-                if snapshot.kind == "text" {
-                    let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
-                    let ciphertext = encryptedData.base64EncodedString()
-                    
-                    try await ClipboardRepository.shared.insertClipboardItem(
-                        id: snapshot.id,
-                        channelId: channelId,
-                        deviceId: snapshot.sourceDevice,
-                        kind: "text",
-                        ciphertext: ciphertext,
-                        imageUrl: nil,
-                        metadata: nil
-                    )
-                } else if snapshot.kind == "image" {
-                    let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
-                    let storagePath = try await ClipboardRepository.shared.uploadImage(id: snapshot.id, data: encryptedData)
-                    
-                    try await ClipboardRepository.shared.insertClipboardItem(
-                        id: snapshot.id,
-                        channelId: channelId,
-                        deviceId: snapshot.sourceDevice,
-                        kind: "image",
-                        ciphertext: nil,
-                        imageUrl: storagePath,
-                        metadata: snapshot.mimeType
-                    )
-                }
+            var lastError: Error?
+            
+            for attempt in 1...Self.maxRetryAttempts {
+                guard !Task.isCancelled else { return }
                 
-                // Already on @MainActor — no need for MainActor.run
-                if let freshItem = try? context.fetch(fetchDesc).first {
-                    freshItem.syncState = "synced"
-                    freshItem.syncedAt = Date()
-                    try? context.save()
+                do {
+                    if snapshot.kind == "text" {
+                        let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
+                        let ciphertext = encryptedData.base64EncodedString()
+                        
+                        try await ClipboardRepository.shared.insertClipboardItem(
+                            id: snapshot.id,
+                            channelId: channelId,
+                            deviceId: snapshot.sourceDevice,
+                            kind: "text",
+                            ciphertext: ciphertext,
+                            imageUrl: nil,
+                            metadata: nil,
+                            deviceName: deviceName
+                        )
+                    } else if snapshot.kind == "image" {
+                        let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
+                        let storagePath = try await ClipboardRepository.shared.uploadImage(id: snapshot.id, data: encryptedData)
+                        
+                        try await ClipboardRepository.shared.insertClipboardItem(
+                            id: snapshot.id,
+                            channelId: channelId,
+                            deviceId: snapshot.sourceDevice,
+                            kind: "image",
+                            ciphertext: nil,
+                            imageUrl: storagePath,
+                            metadata: snapshot.mimeType,
+                            deviceName: deviceName
+                        )
+                    }
+                    
+                    // Success — mark as synced
+                    if let freshItem = try? context.fetch(fetchDesc).first {
+                        freshItem.syncState = "synced"
+                        freshItem.syncedAt = Date()
+                        saveContext(context, message: "Failed to mark item as synced")
+                    }
+                    self.syncStatus = .idle
+                    self.uploadTasks[itemId] = nil
+                    return // Upload succeeded, exit retry loop
+                    
+                } catch {
+                    lastError = error
+                    if Task.isCancelled { return }
+                    
+                    if attempt < Self.maxRetryAttempts {
+                        let delay = Self.baseRetryDelay * UInt64(attempt) // 2s, 4s, 6s
+                        AppLogger.shared.warning(
+                            "Upload attempt \(attempt)/\(Self.maxRetryAttempts) failed, retrying in \(attempt * 2)s",
+                            category: .sync
+                        )
+                        try? await Task.sleep(nanoseconds: delay)
+                    }
                 }
-                self.syncStatus = .idle
-                self.uploadTasks[itemId] = nil
-            } catch {
-                if Task.isCancelled { return }
-                // Already on @MainActor — no need for MainActor.run
-                if let freshItem = try? context.fetch(fetchDesc).first {
-                    freshItem.syncState = "failed"
-                    freshItem.syncError = error.localizedDescription
-                    try? context.save()
-                }
-                self.syncStatus = .error(error.localizedDescription)
-                self.uploadTasks[itemId] = nil
             }
+            
+            // All retries exhausted — mark as failed
+            guard !Task.isCancelled else { return }
+            if let freshItem = try? context.fetch(fetchDesc).first {
+                freshItem.syncState = "failed"
+                freshItem.syncError = lastError?.localizedDescription ?? "Upload failed after \(Self.maxRetryAttempts) attempts"
+                saveContext(context, message: "Failed to mark item as failed")
+            }
+            self.syncStatus = .error(lastError?.localizedDescription ?? "Upload failed")
+            self.uploadTasks[itemId] = nil
         }
         uploadTasks[itemId] = task
     }
@@ -335,7 +362,9 @@ public final class SyncEngine: ObservableObject {
                 previewStr = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
                 rawText = decryptedText
                 
-                // Intentionally NOT writing to clipboard automatically
+                // Intentionally NOT writing to clipboard automatically.
+                // NOTE: RTF formatting is not synced — only plaintext is transmitted.
+                // The receiving device gets plain text; this is a known limitation.
                 
             } else if item.kind == "image", let imageUrl = item.imageUrl {
                 previewStr = "Received Image"
@@ -369,7 +398,7 @@ public final class SyncEngine: ObservableObject {
             self.onLocalItemCopied?(incomingItem)
             
             // Update catch-up cursor so we don't re-fetch this item on reconnect
-            Preferences.shared.lastSeenItemId = item.id.uuidString
+            saveCursor(for: item)
         } catch {
             syncStatus = .error(error.localizedDescription)
         }
@@ -385,5 +414,210 @@ public final class SyncEngine: ObservableObject {
         NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
     }
     
+    
+    // MARK: - Cloud Restore & Browse
+    
+    /// Represents a decrypted cloud item for UI display (not persisted to SwiftData)
+    public struct CloudItem: Identifiable {
+        public let id: UUID
+        public let kind: String
+        public let preview: String
+        public let deviceId: String
+        public let deviceName: String?
+        public let timestamp: Date
+        public let rawData: Data?
+        public let thumbnailData: Data?
+        public let mimeType: String?
+    }
+    
+    /// Fetches and decrypts cloud items for the Shared tab UI.
+    /// Returns decrypted items ready for display (not saved to local DB).
+    public func fetchCloudItemsForUI(
+        limit: Int = 50,
+        beforeTimestamp: Date? = nil,
+        deviceFilter: String? = nil
+    ) async throws -> [CloudItem] {
+        guard let derivedKeys = AppState.shared.derivedKeys else { return [] }
+        let channelId = derivedKeys.channelId
+        
+        let records = try await ClipboardRepository.shared.fetchCloudItems(
+            channelId: channelId,
+            limit: limit,
+            beforeTimestamp: beforeTimestamp,
+            deviceId: deviceFilter
+        )
+        
+        var cloudItems: [CloudItem] = []
+        
+        for record in records {
+            var preview = record.kind == "text" ? "Encrypted Text" : "Encrypted Image"
+            var rawData: Data? = nil
+            var thumbnailData: Data? = nil
+            
+            if record.kind == "text", let ciphertext = record.ciphertext,
+               let encryptedData = Data(base64Encoded: ciphertext),
+               let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
+               let decryptedText = String(data: decryptedData, encoding: .utf8) {
+                preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
+                rawData = decryptedText.data(using: .utf8)
+            } else if record.kind == "image", let imageUrl = record.imageUrl {
+                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
+                    rawData = decryptedData
+                    thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
+                }
+            }
+            
+            cloudItems.append(CloudItem(
+                id: record.id,
+                kind: record.kind,
+                preview: preview,
+                deviceId: record.deviceId,
+                deviceName: record.deviceName,
+                timestamp: record.createdAt,
+                rawData: rawData,
+                thumbnailData: thumbnailData,
+                mimeType: record.metadata
+            ))
+        }
+        
+        return cloudItems
+    }
+    
+    /// Restores cloud items into the local SwiftData database.
+    /// Used by the Settings "Restore from Cloud" button and auto-restore on empty DB.
+    public func restoreFromCloud(limit: Int = 50, since: Date? = nil) async -> Int {
+        guard let derivedKeys = AppState.shared.derivedKeys else { return 0 }
+        let channelId = derivedKeys.channelId
+        
+        do {
+            var allRecords: [ClipboardItemRecord] = []
+            var lastTimestamp: Date? = nil
+            let pageSize = min(limit, 50)
+            
+            // Paginate to fetch up to `limit` items
+            while allRecords.count < limit {
+                let remaining = limit - allRecords.count
+                let fetchLimit = min(remaining, pageSize)
+                
+                let records = try await ClipboardRepository.shared.fetchCloudItems(
+                    channelId: channelId,
+                    limit: fetchLimit,
+                    beforeTimestamp: lastTimestamp
+                )
+                
+                guard !records.isEmpty else { break }
+                
+                // If a time filter is specified, stop when we reach items older than `since`
+                if let since = since {
+                    let filtered = records.filter { $0.createdAt >= since }
+                    allRecords.append(contentsOf: filtered)
+                    if filtered.count < records.count {
+                        break // We've passed the time boundary
+                    }
+                } else {
+                    allRecords.append(contentsOf: records)
+                }
+                
+                // Move pagination cursor to the oldest item in this page
+                lastTimestamp = records.last?.createdAt
+                
+                // If we got fewer than requested, there are no more items
+                if records.count < fetchLimit { break }
+            }
+            
+            var restoredCount = 0
+            
+            for record in allRecords {
+                var preview = record.kind == "text" ? "Restored Text" : "Restored Image"
+                var rawData: Data? = nil
+                var rawText: String? = nil
+                var thumbnailData: Data? = nil
+                
+                if record.kind == "text", let ciphertext = record.ciphertext,
+                   let encryptedData = Data(base64Encoded: ciphertext),
+                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
+                   let decryptedText = String(data: decryptedData, encoding: .utf8) {
+                    preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
+                    rawText = decryptedText
+                } else if record.kind == "image", let imageUrl = record.imageUrl {
+                    if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+                       let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
+                        rawData = decryptedData
+                        thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
+                    }
+                }
+                
+                let localItem = LocalClipboardItem(
+                    id: record.id,
+                    kind: record.kind,
+                    preview: preview,
+                    sourceDevice: record.deviceId,
+                    timestamp: record.createdAt,
+                    isFromThisDevice: record.deviceId == Preferences.shared.deviceId,
+                    syncState: "synced",
+                    isBookmarked: false,
+                    rawData: record.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                    thumbnailData: thumbnailData,
+                    mimeType: record.metadata
+                )
+                
+                // UUID dedup in onLocalItemCopied prevents duplicates
+                self.onLocalItemCopied?(localItem)
+                restoredCount += 1
+            }
+            
+            // Update catch-up cursor
+            if let newestItem = allRecords.first {
+                saveCursor(for: newestItem)
+            }
+            
+            AppLogger.shared.info("Cloud restore: restored \(restoredCount) items", category: .sync)
+            return restoredCount
+        } catch {
+            AppLogger.shared.error("Cloud restore failed", category: .sync, error: error)
+            return 0
+        }
+    }
+    
+    /// Copies a cloud item (not yet in local DB) to the clipboard.
+    public func copyCloudItemToClipboard(_ item: CloudItem) {
+        if item.kind == "text", let rawData = item.rawData, let str = String(data: rawData, encoding: .utf8) {
+            clipboardMonitor.writeToClipboard(.text(str, rtfData: nil))
+        } else if item.kind == "image", let rawData = item.rawData {
+            clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
+        }
+        NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
+    }
+    
+    /// Downloads a cloud item into the local SwiftData database.
+    public func downloadCloudItemToLocal(_ item: CloudItem) {
+        let localItem = LocalClipboardItem(
+            id: item.id,
+            kind: item.kind,
+            preview: item.preview,
+            sourceDevice: item.deviceId,
+            timestamp: item.timestamp,
+            isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
+            syncState: "synced",
+            isBookmarked: false,
+            rawData: item.rawData,
+            thumbnailData: item.thumbnailData,
+            mimeType: item.mimeType
+        )
+        self.onLocalItemCopied?(localItem)
+    }
 
+    private func saveContext(_ context: ModelContext, message: String) {
+        do {
+            try context.save()
+        } catch {
+            AppLogger.shared.error(message, category: .database, error: error)
+        }
+    }
+
+    private func saveCursor(for item: ClipboardItemRecord) {
+        Preferences.shared.lastSeenItemId = item.id.uuidString
+        SyncCursorStore.shared.save(SyncCursor(createdAt: item.createdAt, id: item.id))
+    }
 }

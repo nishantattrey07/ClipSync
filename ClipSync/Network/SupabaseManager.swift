@@ -4,7 +4,12 @@ import Supabase
 public final class SupabaseManager {
     public static let shared = SupabaseManager()
     
-    public private(set) var client: SupabaseClient?
+    private let clientQueue = DispatchQueue(label: "com.clipsync.supabase-manager.client")
+    private var storedClient: SupabaseClient?
+    
+    public var client: SupabaseClient? {
+        clientQueue.sync { storedClient }
+    }
     
     private init() {}
     
@@ -19,11 +24,14 @@ public final class SupabaseManager {
                 emitLocalSessionAsInitialSession: true
             )
         )
-        self.client = SupabaseClient(
+        let client = SupabaseClient(
             supabaseURL: url,
             supabaseKey: anonKey,
             options: options
         )
+        clientQueue.sync {
+            self.storedClient = client
+        }
     }
     
     public func validate() async throws -> ValidationResult {
@@ -43,16 +51,18 @@ public final class SupabaseManager {
             struct PingParams: Encodable {
                 let p_channel_id: String
                 let p_limit: Int
+                let p_after_id: UUID?
             }
-            _ = try await client.rpc("get_clipboard_items", params: PingParams(p_channel_id: "test", p_limit: 1)).execute()
+            _ = try await client.rpc("get_clipboard_items", params: PingParams(p_channel_id: "test", p_limit: 1, p_after_id: nil)).execute()
             result.projectReachable = true
             result.rpcsExist = true
         } catch {
+            AppLogger.shared.error("Supabase validation RPC check failed", category: .network, error: error)
             if error is URLError {
                 result.projectReachable = false
             } else {
                 result.projectReachable = true // We got an HTTP response, so it's reachable
-                // RPC failed, so we leave rpcsExist = false
+                result.rpcsExist = !Self.isMissingFunctionError(error)
             }
         }
         
@@ -65,6 +75,7 @@ public final class SupabaseManager {
             _ = try await client.storage.from("clipboard-images").list()
             result.bucketExists = true
         } catch {
+            AppLogger.shared.error("Supabase validation storage check failed", category: .network, error: error)
             result.bucketExists = false
         }
         
@@ -75,8 +86,11 @@ public final class SupabaseManager {
             result.realtimeEnabled = true
             await testChannel.unsubscribe()
         } catch {
+            AppLogger.shared.error("Supabase validation realtime check failed", category: .network, error: error)
             result.realtimeEnabled = false
         }
+        
+        AppLogger.shared.info("Supabase validation result: \(result.failureDescription)", category: .network)
         
         return result
     }
@@ -88,8 +102,25 @@ public final class SupabaseManager {
         public var realtimeEnabled: Bool
         
         public var isFullyValid: Bool {
-            return projectReachable && rpcsExist && bucketExists && realtimeEnabled
+            return projectReachable && rpcsExist
         }
+        
+        public var failureDescription: String {
+            var failures: [String] = []
+            if !projectReachable { failures.append("project unreachable") }
+            if !rpcsExist { failures.append("RPC missing/inaccessible") }
+            if !bucketExists { failures.append("storage bucket missing/inaccessible") }
+            if !realtimeEnabled { failures.append("realtime unavailable") }
+            return failures.isEmpty ? "all checks passed" : failures.joined(separator: ", ")
+        }
+    }
+
+    private static func isMissingFunctionError(_ error: Error) -> Bool {
+        let description = String(describing: error).lowercased()
+        return description.contains("pgrst202")
+            || description.contains("could not find the function")
+            || description.contains("function public.get_clipboard_items")
+            || description.contains("schema cache")
     }
 }
 

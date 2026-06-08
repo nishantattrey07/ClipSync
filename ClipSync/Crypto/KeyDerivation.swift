@@ -22,6 +22,14 @@ public final class KeyDerivation {
             throw CryptoError.invalidString
         }
         
+        // SECURITY NOTE: The salt is intentionally derived deterministically from the secret.
+        // This is a deliberate design tradeoff: ClipSync needs multiple devices with the same
+        // passphrase to derive identical keys (channelId, encryptionKey, hmacKey) without
+        // any out-of-band salt exchange. A random salt would require a separate key-exchange
+        // protocol. The tradeoff is that users with identical passphrases will share a channel.
+        // Mitigations: Argon2id with t=3, m=64MB makes brute-force expensive even without
+        // a random salt. Users should choose strong, unique passphrases.
+        
         // 1. Deterministic salt = SHA-256(secret)[0..15]
         let secretHash = SHA256.hash(data: secretData)
         let saltData = Data(secretHash.prefix(16))

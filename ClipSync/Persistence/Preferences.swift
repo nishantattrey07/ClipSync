@@ -15,6 +15,9 @@ public final class Preferences {
             let hostName = Host.current().localizedName ?? "Mac"
             defaults.set(hostName, forKey: "deviceName")
         }
+        
+        // Default auto-sync to enabled for new users
+        defaults.register(defaults: ["autoSyncEnabled": true])
     }
     
     public var pollingInterval: TimeInterval {

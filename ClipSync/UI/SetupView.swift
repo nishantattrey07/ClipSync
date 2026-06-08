@@ -75,7 +75,8 @@ public struct SetupView: View {
                 // Sanitize URL if they copied the full Data API URL
                 var cleanURL = projectURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let u = URL(string: cleanURL), let host = u.host {
-                    cleanURL = "\(u.scheme ?? "https")://\(host)"
+                    let port = u.port.map { ":\($0)" } ?? ""
+                    cleanURL = "\(u.scheme ?? "https")://\(host)\(port)"
                 }
                 
                 try await appState.configure(

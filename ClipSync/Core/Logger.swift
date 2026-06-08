@@ -25,6 +25,7 @@ public final class AppLogger {
     private let fileHandle: FileHandle?
     private let dateFormatter: DateFormatter
     private let queue = DispatchQueue(label: "com.clipsync.logger", qos: .utility)
+    private var osLogs: [String: OSLog] = [:]
     
     private init() {
         dateFormatter = DateFormatter()
@@ -91,7 +92,14 @@ public final class AppLogger {
     private func log(level: String, message: String, category: Category) {
         // Write to Apple Unified Logging (shows in Console.app & `log` CLI)
         // This is thread-safe — OSLog is designed for concurrent access.
-        let osLog = OSLog(subsystem: subsystem, category: category.rawValue)
+        let osLog: OSLog
+        if let cached = osLogs[category.rawValue] {
+            osLog = cached
+        } else {
+            let newLog = OSLog(subsystem: subsystem, category: category.rawValue)
+            osLogs[category.rawValue] = newLog
+            osLog = newLog
+        }
         switch level {
         case "ERROR":
             os_log(.error, log: osLog, "%{public}@", message)
@@ -113,6 +121,7 @@ public final class AppLogger {
             let line = "[\(timestamp)] [\(levelCopy)] [\(categoryCopy)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
             self.fileHandle?.write(data)
+            self.fileHandle?.synchronizeFile()
         }
     }
 }

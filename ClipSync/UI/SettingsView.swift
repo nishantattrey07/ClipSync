@@ -1,6 +1,12 @@
 import SwiftUI
 import SwiftData
 
+enum RestoreScope: String, CaseIterable {
+    case last50 = "last50"
+    case last24h = "last24h"
+    case last7d = "last7d"
+}
+
 public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var syncEngine = AppDependencies.shared.syncEngine
@@ -8,6 +14,9 @@ public struct SettingsView: View {
     @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
     @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
     @State private var imageRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.imageRetentionPeriod) ?? .never
+    @State private var restoreScope: RestoreScope = .last50
+    @State private var isRestoring = false
+    @State private var restoreResult: String?
     
     public var body: some View {
         let url = KeychainHelper.shared.supabaseURL ?? "Not configured"
@@ -152,6 +161,57 @@ public struct SettingsView: View {
                 .background(Color.secondary.opacity(0.08))
                 .cornerRadius(10)
                 
+                // Cloud Recovery Card
+                if case .configured = appState.state {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Cloud Recovery")
+                            .font(.headline)
+                        
+                        HStack {
+                            Text("Restore scope:")
+                                .font(.subheadline)
+                            Spacer()
+                            Picker("", selection: $restoreScope) {
+                                Text("Last 50 items").tag(RestoreScope.last50)
+                                Text("Last 24 hours").tag(RestoreScope.last24h)
+                                Text("Last 7 days").tag(RestoreScope.last7d)
+                            }
+                            .frame(width: 160)
+                        }
+                        
+                        Button(action: {
+                            performCloudRestore()
+                        }) {
+                            HStack {
+                                if isRestoring {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "icloud.and.arrow.down")
+                                }
+                                Text(isRestoring ? "Restoring..." : "Restore from Cloud")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(isRestoring)
+                        
+                        if let result = restoreResult {
+                            Text(result)
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+                        
+                        Text("Downloads cloud items into your local history. Duplicates are automatically skipped.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding()
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(10)
+                }
+                
                 Spacer().frame(height: 8)
                 
                 // Disconnect Button
@@ -184,7 +244,37 @@ public struct SettingsView: View {
             for item in items where !item.isBookmarked {
                 context.delete(item)
             }
-            try? context.save()
+            do {
+                try context.save()
+            } catch {
+                AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
+            }
+        }
+    }
+    
+    private func performCloudRestore() {
+        isRestoring = true
+        restoreResult = nil
+        
+        Task {
+            let since: Date?
+            let limit: Int
+            
+            switch restoreScope {
+            case .last50:
+                since = nil
+                limit = 50
+            case .last24h:
+                since = Calendar.current.date(byAdding: .hour, value: -24, to: Date())
+                limit = 200 // Fetch more to cover the time range
+            case .last7d:
+                since = Calendar.current.date(byAdding: .day, value: -7, to: Date())
+                limit = 200
+            }
+            
+            let count = await AppDependencies.shared.syncEngine.restoreFromCloud(limit: limit, since: since)
+            restoreResult = "✓ Restored \(count) items from cloud"
+            isRestoring = false
         }
     }
     

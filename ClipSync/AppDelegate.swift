@@ -8,6 +8,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var popover: NSPopover!
     var settingsWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
+    private var autoRestoreTask: Task<Void, Never>?
+    private var hasAttemptedAutoRestore = false
     
     // Core Data / SwiftData container passed from App
     var modelContainer: ModelContainer?
@@ -32,10 +34,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Observe AppState to start remote sync once configured
         AppDependencies.shared.appState.$state
             .receive(on: RunLoop.main)
-            .sink { newState in
+            .sink { [weak self] newState in
+                guard let self else { return }
                 if newState == .configured {
                     AppDependencies.shared.syncEngine.startRemoteSync()
+                    
+                    // Auto-restore: if local DB is empty (e.g., after schema migration wipe),
+                    // automatically pull the last 50 items from the cloud.
+                    guard !hasAttemptedAutoRestore, autoRestoreTask == nil else { return }
+                    hasAttemptedAutoRestore = true
+                    autoRestoreTask = Task { @MainActor in
+                        defer { self.autoRestoreTask = nil }
+                        let context = AppDependencies.shared.modelContainer.mainContext
+                        let countDesc = FetchDescriptor<LocalClipboardItem>()
+                        let count: Int
+                        do {
+                            count = try context.fetchCount(countDesc)
+                        } catch {
+                            AppLogger.shared.error("Failed to count local items for auto-restore", category: .database, error: error)
+                            return
+                        }
+                        if count == 0 {
+                            AppLogger.shared.info("Local DB is empty — auto-restoring from cloud", category: .sync)
+                            let restored = await AppDependencies.shared.syncEngine.restoreFromCloud(limit: 50)
+                            AppLogger.shared.info("Auto-restore complete: \(restored) items recovered", category: .sync)
+                        }
+                    }
                 } else if newState == .unconfigured {
+                    autoRestoreTask?.cancel()
+                    autoRestoreTask = nil
+                    hasAttemptedAutoRestore = false
                     AppDependencies.shared.syncEngine.stop()
                 }
             }
@@ -81,7 +109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func showPopover(_ sender: AnyObject?) {
         if let button = statusItem.button {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
-            NSApplication.shared.activate(ignoringOtherApps: true)
+            activateApp()
         }
     }
     
@@ -126,7 +154,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         
         settingsWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
         
         // Also close popover if it's open
         popover.performClose(nil)
@@ -148,8 +176,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 for item in items where !item.isBookmarked {
                     context.delete(item)
                 }
-                try? context.save()
+                do {
+                    try context.save()
+                } catch {
+                    AppLogger.shared.error("Failed to clear clipboard history", category: .database, error: error)
+                }
             }
+        }
+    }
+
+    private func activateApp() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 }

@@ -102,7 +102,7 @@ public final class SupabaseManager {
         public var realtimeEnabled: Bool
         
         public var isFullyValid: Bool {
-            return projectReachable && rpcsExist
+            return projectReachable && rpcsExist && bucketExists && realtimeEnabled
         }
         
         public var failureDescription: String {

@@ -16,7 +16,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var lastSyncedItem: ClipboardItemRecord?
     @Published public var activeItemId: UUID?
     
-    public var onLocalItemCopied: ((LocalClipboardItem) -> Void)?
+    public var onLocalItemCopied: ((LocalClipboardItem) -> UUID?)?
     public var modelContext: SwiftData.ModelContext?
     
     private let clipboardMonitor = ClipboardMonitor()
@@ -131,6 +131,7 @@ public final class SyncEngine: ObservableObject {
             var preview = item.kind == "text" ? "Received Text" : "Received Image"
             var rawData: Data? = nil
             var rawText: String? = nil
+            var thumbnailData: Data? = nil
             
             if item.kind == "text", let ciphertext = item.ciphertext,
                let encryptedData = Data(base64Encoded: ciphertext),
@@ -142,8 +143,11 @@ public final class SyncEngine: ObservableObject {
                 if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
                    let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
                     rawData = decryptedData
+                    thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
                 }
             }
+
+            let storedData = item.kind == "text" ? rawText?.data(using: .utf8) : rawData
             
             let incomingItem = LocalClipboardItem(
                 id: item.id,
@@ -153,12 +157,14 @@ public final class SyncEngine: ObservableObject {
                 timestamp: item.createdAt,
                 isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
                 syncState: "synced",
+                contentHash: storedData.flatMap(Self.stableContentHash),
                 isBookmarked: false,
-                rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
+                rawData: storedData,
+                thumbnailData: thumbnailData,
                 mimeType: item.metadata
             )
             
-            self.onLocalItemCopied?(incomingItem)
+            _ = self.onLocalItemCopied?(incomingItem)
         }
         
         // Items are sorted by createdAt DESC, so first item is newest.
@@ -205,18 +211,8 @@ public final class SyncEngine: ObservableObject {
             return
         }
         
-        let contentHash: String?
-        if let canonicalBytes = ContentProcessor.canonicalBytes(for: content) {
-            if let derivedKeys = AppState.shared.derivedKeys {
-                contentHash = Encryption.contentHash(canonicalBytes, using: derivedKeys.hmacKey)
-            } else {
-                // Local-only fallback: plain SHA256 for dedup purposes
-                let digest = SHA256.hash(data: canonicalBytes)
-                contentHash = digest.map { String(format: "%02x", $0) }.joined()
-            }
-        } else {
-            contentHash = nil
-        }
+        let contentHash = ContentProcessor.canonicalBytes(for: content)
+            .flatMap(Self.stableContentHash)
         
         let localItem = LocalClipboardItem(
             id: itemId,
@@ -236,11 +232,15 @@ public final class SyncEngine: ObservableObject {
         
         // Pass to the app to save to SwiftData (unencrypted local DB)
         // Already on @MainActor — call directly
-        self.onLocalItemCopied?(localItem)
+        guard let persistedItemId = self.onLocalItemCopied?(localItem) else {
+            AppLogger.shared.error("Failed to persist clipboard item before sync", category: .database)
+            syncStatus = .error("Failed to save clipboard item")
+            return
+        }
         
         // At this point we sync manually only if autoSyncEnabled is true
         if Preferences.shared.autoSyncEnabled {
-            self.syncItemManually(itemId: localItem.id)
+            self.syncItemManually(itemId: persistedItemId)
         }
     }
     
@@ -257,6 +257,7 @@ public final class SyncEngine: ObservableObject {
         
         let fetchDesc = FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
         guard let item = try? context.fetch(fetchDesc).first else { return }
+        guard item.syncState != "synced", uploadTasks[itemId] == nil else { return }
         guard let rawData = item.rawData else { return }
         
         item.syncState = "syncing"
@@ -402,6 +403,8 @@ public final class SyncEngine: ObservableObject {
                 timestamp: item.createdAt,
                 isFromThisDevice: false,
                 syncState: "synced",
+                contentHash: (item.kind == "text" ? rawText?.data(using: .utf8) : rawData)
+                    .flatMap(Self.stableContentHash),
                 isBookmarked: false,
                 rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
                 thumbnailData: thumbnailData,
@@ -409,7 +412,7 @@ public final class SyncEngine: ObservableObject {
             )
             
             // Already on @MainActor — call directly
-            self.onLocalItemCopied?(incomingItem)
+            _ = self.onLocalItemCopied?(incomingItem)
             
             // Update catch-up cursor so we don't re-fetch this item on reconnect
             saveCursor(for: item)
@@ -570,6 +573,8 @@ public final class SyncEngine: ObservableObject {
                     timestamp: record.createdAt,
                     isFromThisDevice: record.deviceId == Preferences.shared.deviceId,
                     syncState: "synced",
+                    contentHash: (record.kind == "text" ? rawText?.data(using: .utf8) : rawData)
+                        .flatMap(Self.stableContentHash),
                     isBookmarked: false,
                     rawData: record.kind == "text" ? rawText?.data(using: .utf8) : rawData,
                     thumbnailData: thumbnailData,
@@ -577,7 +582,7 @@ public final class SyncEngine: ObservableObject {
                 )
                 
                 // UUID dedup in onLocalItemCopied prevents duplicates
-                self.onLocalItemCopied?(localItem)
+                _ = self.onLocalItemCopied?(localItem)
                 restoredCount += 1
             }
             
@@ -614,12 +619,13 @@ public final class SyncEngine: ObservableObject {
             timestamp: item.timestamp,
             isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
             syncState: "synced",
+            contentHash: item.rawData.flatMap(Self.stableContentHash),
             isBookmarked: false,
             rawData: item.rawData,
             thumbnailData: item.thumbnailData,
             mimeType: item.mimeType
         )
-        self.onLocalItemCopied?(localItem)
+        _ = self.onLocalItemCopied?(localItem)
     }
 
     private func saveContext(_ context: ModelContext, message: String) {
@@ -633,5 +639,9 @@ public final class SyncEngine: ObservableObject {
     private func saveCursor(for item: ClipboardItemRecord) {
         Preferences.shared.lastSeenItemId = item.id.uuidString
         SyncCursorStore.shared.save(SyncCursor(createdAt: item.createdAt, id: item.id))
+    }
+
+    private static func stableContentHash(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }

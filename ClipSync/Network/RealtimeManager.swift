@@ -12,6 +12,7 @@ public final class RealtimeManager: ObservableObject {
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
     private var statusSubscription: RealtimeSubscription?
+    private var subscriptionGeneration = 0
     
     public var onItemReceived: ((ClipboardItemRecord) -> Void)?
     public var onReconnected: (() -> Void)?
@@ -31,6 +32,9 @@ public final class RealtimeManager: ObservableObject {
         guard let client = SupabaseManager.shared.client else {
             throw SupabaseError.notInitialized
         }
+
+        subscriptionGeneration += 1
+        let generation = subscriptionGeneration
         
         // Unsubscribe from any existing channel
         statusSubscription?.cancel()
@@ -43,8 +47,8 @@ public final class RealtimeManager: ObservableObject {
         
         let newChannel = client.realtimeV2.channel("public:clipboard_items:channel_id=eq.\(channelId)")
         statusSubscription = newChannel.onStatusChange { [weak self] status in
-            Task { @MainActor in
-                self?.handleStatusChange(status)
+            Task { @MainActor [weak self] in
+                self?.handleStatusChange(status, generation: generation)
             }
         }
         
@@ -96,6 +100,7 @@ public final class RealtimeManager: ObservableObject {
     
     public func unsubscribe() async {
         shouldReconnect = false
+        subscriptionGeneration += 1
         reconnectTask?.cancel()
         reconnectTask = nil
         statusSubscription?.cancel()
@@ -108,7 +113,8 @@ public final class RealtimeManager: ObservableObject {
         self.channelId = nil
     }
     
-    private func handleStatusChange(_ status: RealtimeChannelStatus) {
+    private func handleStatusChange(_ status: RealtimeChannelStatus, generation: Int) {
+        guard generation == subscriptionGeneration else { return }
         isSubscribed = status == .subscribed
         
         if status == .unsubscribed, shouldReconnect {

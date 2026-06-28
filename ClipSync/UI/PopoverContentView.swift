@@ -9,6 +9,36 @@ enum PopoverTab: String, CaseIterable, Identifiable {
     var id: String { self.rawValue }
 }
 
+private struct LocalDayGroup: Identifiable {
+    let id: Date
+    let items: [LocalClipboardItem]
+}
+
+private struct SharedDayGroup: Identifiable {
+    let id: Date
+    let items: [SharedClipboardItem]
+}
+
+private enum ClipboardDateFormatting {
+    static func sectionTitle(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    static func rowTime(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+
+    static func fullUTC(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+}
+
 public struct PopoverContentView: View {
     @ObservedObject var syncEngine: SyncEngine
     @EnvironmentObject var appState: AppState
@@ -74,8 +104,11 @@ public struct PopoverContentView: View {
                                 subtitle: "Items you copy will appear here."
                             )
                         } else {
-                            ForEach(deviceItems) { item in
-                                PopoverRowView(item: item, syncEngine: syncEngine)
+                            ForEach(groupedByDay(deviceItems)) { group in
+                                dayHeader(group.id)
+                                ForEach(group.items) { item in
+                                    PopoverRowView(item: item, syncEngine: syncEngine)
+                                }
                             }
                         }
                     } else if selectedTab == .shared {
@@ -89,8 +122,11 @@ public struct PopoverContentView: View {
                                 subtitle: "Star items to keep them from being auto-deleted."
                             )
                         } else {
-                            ForEach(bookmarkedItems) { item in
-                                PopoverRowView(item: item, syncEngine: syncEngine)
+                            ForEach(groupedByDay(bookmarkedItems)) { group in
+                                dayHeader(group.id)
+                                ForEach(group.items) { item in
+                                    PopoverRowView(item: item, syncEngine: syncEngine)
+                                }
                             }
                         }
                     }
@@ -108,6 +144,21 @@ public struct PopoverContentView: View {
             item.preview.lowercased().contains(query) ||
             (item.kind == "text" && item.rawData.flatMap({ String(data: $0, encoding: .utf8) })?.lowercased().contains(query) == true)
         }
+    }
+
+    private func groupedByDay(_ items: [LocalClipboardItem]) -> [LocalDayGroup] {
+        let calendar = Calendar.current
+        let grouped = Dictionary(grouping: items) { calendar.startOfDay(for: $0.timestamp) }
+        return grouped.keys.sorted(by: >).map { LocalDayGroup(id: $0, items: grouped[$0] ?? []) }
+    }
+
+    private func dayHeader(_ date: Date) -> some View {
+        Text(ClipboardDateFormatting.sectionTitle(date))
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+            .padding(.top, 4)
     }
     
     @ViewBuilder
@@ -341,9 +392,10 @@ struct PopoverRowView: View {
                 }
                 
                 HStack {
-                    Text(item.timestamp, style: .time)
+                    Text(ClipboardDateFormatting.rowTime(item.timestamp))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
+                        .help(ClipboardDateFormatting.fullUTC(item.timestamp))
                         
                     if item.rtfData != nil {
                         Text("RTF")
@@ -445,26 +497,22 @@ struct PopoverRowView: View {
 struct CloudSharedTabView: View {
     @ObservedObject var syncEngine: SyncEngine
     @Binding var searchText: String
-    
-    @State private var cloudItems: [SyncEngine.CloudItem] = []
-    @State private var isLoading = false
-    @State private var hasMoreItems = true
-    @State private var errorMessage: String?
-    @State private var selectedDeviceFilter: String = "all"
-    @State private var knownDevices: [(id: String, name: String)] = []
+    @ObservedObject private var store = SharedItemsStore.shared
+    @ObservedObject private var directory = DeviceDirectoryStore.shared
+    @State private var selectedDeviceFilter: UUID?
     
     var body: some View {
         VStack(spacing: 0) {
             // Device filter
-            if !knownDevices.isEmpty {
+            if directory.knownDeviceIds.count > 1 {
                 HStack(spacing: 6) {
                     Image(systemName: "desktopcomputer")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                     Picker("", selection: $selectedDeviceFilter) {
-                        Text("All Devices").tag("all")
-                        ForEach(knownDevices, id: \.id) { device in
-                            Text(device.name).tag(device.id)
+                        Text("All Devices").tag(nil as UUID?)
+                        ForEach(directory.knownDeviceIds, id: \.self) { deviceId in
+                            Text(directory.displayName(for: deviceId)).tag(deviceId as UUID?)
                         }
                     }
                     .pickerStyle(.menu)
@@ -482,7 +530,7 @@ struct CloudSharedTabView: View {
                 .padding(.bottom, 4)
             }
             
-            if isLoading && cloudItems.isEmpty {
+            if store.isLoading && store.items.isEmpty {
                 VStack(spacing: 12) {
                     Spacer().frame(height: 60)
                     ProgressView()
@@ -491,7 +539,7 @@ struct CloudSharedTabView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-            } else if let error = errorMessage, cloudItems.isEmpty {
+            } else if let error = store.errorMessage, store.items.isEmpty {
                 VStack(spacing: 12) {
                     Spacer().frame(height: 40)
                     Image(systemName: "exclamationmark.icloud")
@@ -515,11 +563,19 @@ struct CloudSharedTabView: View {
                     subtitle: "Items synced to Supabase will appear here."
                 )
             } else {
-                ForEach(filteredCloudItems) { item in
-                    CloudRowView(item: item, syncEngine: syncEngine)
+                ForEach(groupedCloudItems) { group in
+                    Text(ClipboardDateFormatting.sectionTitle(group.id))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 4)
+                    ForEach(group.items) { item in
+                        CloudRowView(item: item, syncEngine: syncEngine)
+                    }
                 }
                 
-                if hasMoreItems && !isLoading {
+                if store.hasMore && !store.isLoading {
                     Button(action: { loadMore() }) {
                         HStack {
                             Image(systemName: "arrow.down.circle")
@@ -532,7 +588,7 @@ struct CloudSharedTabView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .padding(.top, 4)
-                } else if isLoading {
+                } else if store.isLoading {
                     HStack {
                         ProgressView()
                             .controlSize(.mini)
@@ -545,92 +601,57 @@ struct CloudSharedTabView: View {
             }
         }
         .task {
-            loadItems(refresh: true)
+            if store.items.isEmpty {
+                await store.loadInitial(deviceFilter: selectedDeviceFilter)
+            }
         }
         .onChange(of: selectedDeviceFilter) { _, _ in
             loadItems(refresh: true)
         }
     }
     
-    private var filteredCloudItems: [SyncEngine.CloudItem] {
-        guard !searchText.isEmpty else { return cloudItems }
+    private var filteredCloudItems: [SharedClipboardItem] {
+        guard !searchText.isEmpty else { return store.items }
         let query = searchText.lowercased()
-        return cloudItems.filter { item in
+        return store.items.filter { item in
             item.preview.lowercased().contains(query)
         }
     }
+
+    private var groupedCloudItems: [SharedDayGroup] {
+        let calendar = Calendar.current
+        let grouped = Dictionary(grouping: filteredCloudItems) {
+            calendar.startOfDay(for: $0.timestamp)
+        }
+        return grouped.keys.sorted(by: >).map { SharedDayGroup(id: $0, items: grouped[$0] ?? []) }
+    }
     
     private func loadItems(refresh: Bool) {
-        isLoading = true
-        errorMessage = nil
-        if refresh {
-            cloudItems = []
-            hasMoreItems = true
-        }
-        
         Task {
-            do {
-                let deviceFilter = selectedDeviceFilter == "all" ? nil : selectedDeviceFilter
-                let items = try await syncEngine.fetchCloudItemsForUI(
-                    limit: 50,
-                    beforeTimestamp: nil,
-                    deviceFilter: deviceFilter
-                )
-                cloudItems = items
-                hasMoreItems = items.count >= 50
-                
-                // Build device list from fetched items
-                var deviceMap: [String: String] = [:]
-                for item in items {
-                    if deviceMap[item.deviceId] == nil {
-                        deviceMap[item.deviceId] = item.deviceName ?? String(item.deviceId.prefix(8))
-                    }
-                }
-                knownDevices = deviceMap.map { (id: $0.key, name: $0.value) }
-                    .sorted { $0.name < $1.name }
-            } catch {
-                errorMessage = error.localizedDescription
+            if refresh {
+                await store.loadInitial(deviceFilter: selectedDeviceFilter)
+            } else {
+                await store.loadNextPage()
             }
-            isLoading = false
         }
     }
     
     private func loadMore() {
-        guard let lastItem = cloudItems.last else { return }
-        isLoading = true
-        
-        Task {
-            do {
-                let deviceFilter = selectedDeviceFilter == "all" ? nil : selectedDeviceFilter
-                let moreItems = try await syncEngine.fetchCloudItemsForUI(
-                    limit: 50,
-                    beforeTimestamp: lastItem.timestamp,
-                    deviceFilter: deviceFilter
-                )
-                cloudItems.append(contentsOf: moreItems)
-                hasMoreItems = moreItems.count >= 50
-                
-                // Update device list
-                for item in moreItems {
-                    if !knownDevices.contains(where: { $0.id == item.deviceId }) {
-                        knownDevices.append((id: item.deviceId, name: item.deviceName ?? String(item.deviceId.prefix(8))))
-                    }
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isLoading = false
-        }
+        loadItems(refresh: false)
     }
 }
 
 // Cloud Item Row
 struct CloudRowView: View {
-    let item: SyncEngine.CloudItem
+    let item: SharedClipboardItem
     @ObservedObject var syncEngine: SyncEngine
+    @ObservedObject private var directory = DeviceDirectoryStore.shared
     @State private var isHoveringImage = false
+    @State private var fullImageData: Data?
+    @State private var isBookmarking = false
     
     var body: some View {
+        let localState = syncEngine.sharedItemLocalState(id: item.id)
         HStack(alignment: .top, spacing: 12) {
             // Thumbnail for images
             if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
@@ -640,9 +661,18 @@ struct CloudRowView: View {
                     .frame(width: 32, height: 32)
                     .cornerRadius(6)
                     .clipped()
-                    .onHover { hovering in isHoveringImage = hovering }
+                    .onHover { hovering in
+                        isHoveringImage = hovering
+                        if hovering, fullImageData == nil {
+                            Task {
+                                fullImageData = try? await SharedItemsStore.shared
+                                    .ensureFullContent(id: item.id).rawData
+                            }
+                        }
+                    }
                     .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
-                        if let fullData = item.rawData, let fullImage = NSImage(data: fullData) {
+                        if let fullData = fullImageData ?? item.rawData,
+                           let fullImage = NSImage(data: fullData) {
                             Image(nsImage: fullImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
@@ -659,12 +689,13 @@ struct CloudRowView: View {
                     .foregroundColor(.primary)
                 
                 HStack {
-                    Text(item.timestamp, style: .time)
+                    Text(ClipboardDateFormatting.rowTime(item.timestamp))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
+                        .help(ClipboardDateFormatting.fullUTC(item.timestamp))
                     
                     // Device label
-                    Text(item.deviceName ?? String(item.deviceId.prefix(8)))
+                    Text(directory.displayName(for: item.deviceId))
                         .font(.system(size: 9, weight: .medium))
                         .foregroundColor(.cyan)
                         .padding(.horizontal, 4)
@@ -673,18 +704,31 @@ struct CloudRowView: View {
                         .cornerRadius(3)
                     
                     Spacer()
+
+                    if localState.available {
+                        Text("Available locally")
+                            .font(.system(size: 9))
+                            .foregroundColor(.green)
+                    }
                     
                     HStack(spacing: 4) {
-                        // Download to local
                         Button(action: {
-                            syncEngine.downloadCloudItemToLocal(item)
+                            isBookmarking = true
+                            Task {
+                                await syncEngine.bookmarkSharedItem(id: item.id)
+                                isBookmarking = false
+                            }
                         }) {
-                            Image(systemName: "arrow.down.to.line")
-                                .foregroundColor(.blue)
-                                .font(.system(size: 11))
+                            if isBookmarking {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: localState.bookmarked ? "star.fill" : "star")
+                                    .foregroundColor(localState.bookmarked ? .yellow : .secondary)
+                            }
                         }
+                        .disabled(isBookmarking || localState.bookmarked)
                         .buttonStyle(.plain)
-                        .help("Save to local history")
+                        .help("Save in Bookmarks")
                     }
                     .onTapGesture {}
                 }
@@ -695,7 +739,7 @@ struct CloudRowView: View {
         .cornerRadius(8)
         .contentShape(Rectangle())
         .onTapGesture {
-            syncEngine.copyCloudItemToClipboard(item)
+            Task { await syncEngine.copySharedItemToClipboard(id: item.id) }
         }
     }
 }

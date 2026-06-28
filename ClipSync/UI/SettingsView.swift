@@ -10,6 +10,7 @@ enum RestoreScope: String, CaseIterable {
 public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var syncEngine: SyncEngine
+    @ObservedObject private var directory = DeviceDirectoryStore.shared
     @State private var showClearConfirmation = false
     @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
     @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
@@ -17,6 +18,9 @@ public struct SettingsView: View {
     @State private var restoreScope: RestoreScope = .last50
     @State private var isRestoring = false
     @State private var restoreResult: String?
+    @State private var ownerName = Preferences.shared.deviceName
+    @State private var isSavingOwnerName = false
+    @State private var ownerNameResult: String?
 
     public init(syncEngine: SyncEngine) {
         self.syncEngine = syncEngine
@@ -81,6 +85,75 @@ public struct SettingsView: View {
                 .padding()
                 .background(Color.secondary.opacity(0.08))
                 .cornerRadius(10)
+
+                if case .configured = appState.state {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Devices")
+                            .font(.headline)
+
+                        Text("This Device")
+                            .font(.subheadline)
+                            .fontWeight(.medium)
+
+                        HStack {
+                            TextField("Published device name", text: $ownerName)
+                                .textFieldStyle(.roundedBorder)
+                            Button(isSavingOwnerName ? "Saving..." : "Save") {
+                                saveOwnerName()
+                            }
+                            .disabled(
+                                isSavingOwnerName
+                                    || ownerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        }
+
+                        Text(DeviceIdentityStore.shared.deviceId.uuidString)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+
+                        if let ownerNameResult {
+                            Text(ownerNameResult)
+                                .font(.caption)
+                                .foregroundColor(ownerNameResult == "Published" ? .green : .red)
+                        }
+
+                        let otherDevices = directory.knownDeviceIds.filter {
+                            $0 != DeviceIdentityStore.shared.deviceId
+                        }
+                        if !otherDevices.isEmpty {
+                            Divider().padding(.vertical, 2)
+                            Text("Local Aliases")
+                                .font(.subheadline)
+                                .fontWeight(.medium)
+
+                            ForEach(otherDevices, id: \.self) { deviceId in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(directory.publishedName(for: deviceId) ?? "Unknown device")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Text(String(deviceId.uuidString.prefix(8)))
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    TextField(
+                                        "Optional local alias",
+                                        text: Binding(
+                                            get: { directory.aliases[deviceId] ?? "" },
+                                            set: { directory.setAlias($0, for: deviceId) }
+                                        )
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                        }
+                    }
+                    .padding()
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(10)
+                }
                 
                 // Preferences Card
                 VStack(alignment: .leading, spacing: 8) {
@@ -222,7 +295,7 @@ public struct SettingsView: View {
                 Button(role: .destructive) {
                     appState.reset()
                 } label: {
-                    Text("Disconnect & Reset")
+                    Text("Disconnect from Server")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -240,6 +313,23 @@ public struct SettingsView: View {
             }
         } message: {
             Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
+        }
+        .task {
+            ownerName = Preferences.shared.deviceName
+        }
+    }
+
+    private func saveOwnerName() {
+        isSavingOwnerName = true
+        ownerNameResult = nil
+        Task {
+            do {
+                try await directory.setOwnerName(ownerName)
+                ownerNameResult = "Published"
+            } catch {
+                ownerNameResult = error.localizedDescription
+            }
+            isSavingOwnerName = false
         }
     }
     

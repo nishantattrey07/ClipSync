@@ -6,6 +6,7 @@ public struct SetupView: View {
     @State private var projectURL = ""
     @State private var publishableKey = ""
     @State private var clipboardSecret = ""
+    @State private var deviceName = Preferences.shared.deviceName
     @State private var isConnecting = false
     @State private var errorMessage: String? = nil
     
@@ -39,6 +40,9 @@ public struct SetupView: View {
                 
                 SecureField("E2E Encryption Secret", text: $clipboardSecret)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
+
+                TextField("This device's name", text: $deviceName)
+                    .textFieldStyle(RoundedBorderTextFieldStyle())
             }
             .padding(.top, 10)
             
@@ -59,7 +63,13 @@ public struct SetupView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(projectURL.isEmpty || publishableKey.isEmpty || clipboardSecret.isEmpty || isConnecting)
+            .disabled(
+                projectURL.isEmpty
+                    || publishableKey.isEmpty
+                    || clipboardSecret.isEmpty
+                    || deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || isConnecting
+            )
             .padding(.top, 10)
         }
         .padding(30)
@@ -82,7 +92,8 @@ public struct SetupView: View {
                 try await appState.configure(
                     url: cleanURL,
                     key: publishableKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                    secret: clipboardSecret
+                    secret: clipboardSecret,
+                    deviceName: deviceName
                 )
                 isConnecting = false
             } catch {

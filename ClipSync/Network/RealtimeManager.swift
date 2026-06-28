@@ -12,9 +12,11 @@ public final class RealtimeManager: ObservableObject {
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
     private var statusSubscription: RealtimeSubscription?
+    private var changeSubscriptions: [RealtimeSubscription] = []
     private var subscriptionGeneration = 0
     
     public var onItemReceived: ((ClipboardItemRecord) -> Void)?
+    public var onDeviceProfileChanged: ((ClipboardDeviceRecord) -> Void)?
     public var onReconnected: (() -> Void)?
     
     public init() {}
@@ -39,53 +41,70 @@ public final class RealtimeManager: ObservableObject {
         // Unsubscribe from any existing channel
         statusSubscription?.cancel()
         statusSubscription = nil
+        changeSubscriptions.forEach { $0.cancel() }
+        changeSubscriptions.removeAll()
         if let channel {
             await channel.unsubscribe()
         }
         self.channel = nil
         self.isSubscribed = false
         
-        let newChannel = client.realtimeV2.channel("public:clipboard_items:channel_id=eq.\(channelId)")
+        let newChannel = client.realtimeV2.channel("clipsync:channel_id=eq.\(channelId)")
         statusSubscription = newChannel.onStatusChange { [weak self] status in
             Task { @MainActor [weak self] in
                 self?.handleStatusChange(status, generation: generation)
             }
         }
         
-        _ = newChannel.onPostgresChange(
+        let itemSubscription = newChannel.onPostgresChange(
             InsertAction.self,
             schema: "public",
             table: "clipboard_items",
             filter: "channel_id=eq.\(channelId)"
         ) { [weak self] action in
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .custom { decoder in
-                let container = try decoder.singleValueContainer()
-                let dateString = try container.decode(String.self)
-                
-                // Create formatter inside closure to avoid Sendable capture warnings
-                let formatter = ISO8601DateFormatter()
-                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                if let date = formatter.date(from: dateString) {
-                    return date
-                }
-                
-                let fallback = ISO8601DateFormatter()
-                if let date = fallback.date(from: dateString) {
-                    return date
-                }
-                throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid date: \(dateString)")
-            }
-            
-            guard let item = try? action.decodeRecord(as: ClipboardItemRecord.self, decoder: decoder) else {
+            guard let item = try? action.decodeRecord(
+                as: ClipboardItemRecord.self,
+                decoder: JSONDecoder()
+            ) else {
                 return
             }
-            
-            // We got a new item!
             Task { @MainActor [weak self] in
                 self?.onItemReceived?(item)
             }
         }
+        changeSubscriptions.append(itemSubscription)
+
+        let deviceInsertSubscription = newChannel.onPostgresChange(
+            InsertAction.self,
+            schema: "public",
+            table: "clipboard_devices",
+            filter: "channel_id=eq.\(channelId)"
+        ) { [weak self] action in
+            guard let device = try? action.decodeRecord(
+                as: ClipboardDeviceRecord.self,
+                decoder: JSONDecoder()
+            ) else { return }
+            Task { @MainActor [weak self] in
+                self?.onDeviceProfileChanged?(device)
+            }
+        }
+        changeSubscriptions.append(deviceInsertSubscription)
+
+        let deviceUpdateSubscription = newChannel.onPostgresChange(
+            UpdateAction.self,
+            schema: "public",
+            table: "clipboard_devices",
+            filter: "channel_id=eq.\(channelId)"
+        ) { [weak self] action in
+            guard let device = try? action.decodeRecord(
+                as: ClipboardDeviceRecord.self,
+                decoder: JSONDecoder()
+            ) else { return }
+            Task { @MainActor [weak self] in
+                self?.onDeviceProfileChanged?(device)
+            }
+        }
+        changeSubscriptions.append(deviceUpdateSubscription)
         
         try await newChannel.subscribeWithError()
         self.channel = newChannel
@@ -105,6 +124,8 @@ public final class RealtimeManager: ObservableObject {
         reconnectTask = nil
         statusSubscription?.cancel()
         statusSubscription = nil
+        changeSubscriptions.forEach { $0.cancel() }
+        changeSubscriptions.removeAll()
         if let channel = self.channel {
             await channel.unsubscribe()
         }
@@ -115,9 +136,14 @@ public final class RealtimeManager: ObservableObject {
     
     private func handleStatusChange(_ status: RealtimeChannelStatus, generation: Int) {
         guard generation == subscriptionGeneration else { return }
+        let wasSubscribed = isSubscribed
         isSubscribed = status == .subscribed
-        
-        if status == .unsubscribed, shouldReconnect {
+
+        if status == .subscribed {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectAttempts = 0
+        } else if status == .unsubscribed, shouldReconnect, wasSubscribed {
             scheduleReconnect()
         }
     }

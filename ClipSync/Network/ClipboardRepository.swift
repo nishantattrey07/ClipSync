@@ -3,177 +3,279 @@ import Supabase
 
 public final class ClipboardRepository {
     public static let shared = ClipboardRepository()
-    
+
     private func getClient() throws -> SupabaseClient {
         guard let client = SupabaseManager.shared.client else {
             throw SupabaseError.notInitialized
         }
         return client
     }
-    
+
     private init() {}
-    
+
+    public func registerDevice(
+        channelId: String,
+        deviceId: UUID,
+        encryptedProfile: String,
+        profileVersion: Int16,
+        deviceSecret: String
+    ) async throws -> ClipboardDeviceRecord {
+        struct Params: Encodable {
+            let p_channel_id: String
+            let p_device_id: UUID
+            let p_profile_ciphertext: String
+            let p_profile_version: Int16
+            let p_device_secret: String
+        }
+
+        try await getClient().rpc(
+            "register_clipboard_device",
+            params: Params(
+                p_channel_id: channelId,
+                p_device_id: deviceId,
+                p_profile_ciphertext: encryptedProfile,
+                p_profile_version: profileVersion,
+                p_device_secret: deviceSecret
+            )
+        ).execute()
+
+        guard let record = try await fetchDevices(channelId: channelId)
+            .first(where: { $0.deviceId == deviceId }) else {
+            throw ClipboardRepositoryError.registeredDeviceMissing
+        }
+        return record
+    }
+
+    public func fetchDevices(channelId: String) async throws -> [ClipboardDeviceRecord] {
+        struct Params: Encodable { let p_channel_id: String }
+        let response = try await getClient().rpc(
+            "get_clipboard_devices",
+            params: Params(p_channel_id: channelId)
+        ).execute()
+        return try JSONDecoder().decode([ClipboardDeviceRecord].self, from: response.data)
+    }
+
     public func insertClipboardItem(
         id: UUID,
         channelId: String,
-        deviceId: String,
+        deviceId: UUID,
+        deviceSecret: String,
         kind: String,
+        payloadVersion: Int16 = 1,
         ciphertext: String?,
-        imageUrl: String?,
-        metadata: String?,
-        deviceName: String?
+        imagePath: String?,
+        thumbnailCiphertext: String?,
+        mimeType: String?
     ) async throws {
-        struct InsertParams: Encodable {
+        struct Params: Encodable {
             let p_id: UUID
             let p_channel_id: String
-            let p_device_id: String
+            let p_device_id: UUID
+            let p_device_secret: String
             let p_kind: String
+            let p_payload_version: Int16
             let p_ciphertext: String?
-            let p_image_url: String?
-            let p_metadata: String?
-            let p_device_name: String?
+            let p_image_path: String?
+            let p_thumbnail_ciphertext: String?
+            let p_mime_type: String?
         }
-        
-        let params = InsertParams(
-            p_id: id,
-            p_channel_id: channelId,
-            p_device_id: deviceId,
-            p_kind: kind,
-            p_ciphertext: ciphertext,
-            p_image_url: imageUrl,
-            p_metadata: metadata,
-            p_device_name: deviceName
-        )
-        
-        try await getClient().rpc("insert_clipboard_item", params: params).execute()
+
+        try await getClient().rpc(
+            "insert_clipboard_item",
+            params: Params(
+                p_id: id,
+                p_channel_id: channelId,
+                p_device_id: deviceId,
+                p_device_secret: deviceSecret,
+                p_kind: kind,
+                p_payload_version: payloadVersion,
+                p_ciphertext: ciphertext,
+                p_image_path: imagePath,
+                p_thumbnail_ciphertext: thumbnailCiphertext,
+                p_mime_type: mimeType
+            )
+        ).execute()
     }
-    
-    public func getClipboardItems(
-        channelId: String,
-        limit: Int = 50,
-        afterId: UUID? = nil
-    ) async throws -> [ClipboardItemRecord] {
-        struct GetParams: Encodable {
-            let p_channel_id: String
-            let p_limit: Int
-            let p_after_id: UUID?
-        }
-        
-        let params = GetParams(
-            p_channel_id: channelId,
-            p_limit: limit,
-            p_after_id: afterId
-        )
-        
-        let response = try await getClient().rpc("get_clipboard_items", params: params).execute()
-        let data = response.data
-        let items = try JSONDecoder().decode([ClipboardItemRecord].self, from: data)
-        return items
-    }
-    
+
     public func fetchCloudItems(
         channelId: String,
         limit: Int = 50,
         beforeTimestamp: Date? = nil,
-        deviceId: String? = nil
+        beforeId: UUID? = nil,
+        deviceId: UUID? = nil
     ) async throws -> [ClipboardItemRecord] {
-        struct FetchParams: Encodable {
+        struct Params: Encodable {
             let p_channel_id: String
             let p_limit: Int
             let p_before_timestamp: String?
-            let p_device_id: String?
+            let p_before_id: UUID?
+            let p_device_id: UUID?
         }
-        
-        let timestampStr: String?
-        if let ts = beforeTimestamp {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            timestampStr = formatter.string(from: ts)
-        } else {
-            timestampStr = nil
-        }
-        
-        let params = FetchParams(
-            p_channel_id: channelId,
-            p_limit: limit,
-            p_before_timestamp: timestampStr,
-            p_device_id: deviceId
-        )
-        
-        let response = try await getClient().rpc("get_clipboard_items_paginated", params: params).execute()
-        let data = response.data
-        let items = try JSONDecoder().decode([ClipboardItemRecord].self, from: data)
-        return items
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let response = try await getClient().rpc(
+            "get_clipboard_items_paginated",
+            params: Params(
+                p_channel_id: channelId,
+                p_limit: limit,
+                p_before_timestamp: beforeTimestamp.map(formatter.string),
+                p_before_id: beforeId,
+                p_device_id: deviceId
+            )
+        ).execute()
+        return try JSONDecoder().decode([ClipboardItemRecord].self, from: response.data)
     }
-    
+
     public func uploadImage(id: UUID, data: Data) async throws -> String {
         let path = "\(id.uuidString).enc"
-        
-        // Use upload with an empty FileOptions, or specify contentType if needed
-        _ = try await getClient().storage
-            .from("clipboard-images")
-            .upload(
-                path,
-                data: data,
-                options: FileOptions(contentType: "application/octet-stream")
-            )
-        
+        do {
+            _ = try await getClient().storage
+                .from("clipboard-images")
+                .upload(
+                    path,
+                    data: data,
+                    options: FileOptions(contentType: "application/octet-stream")
+                )
+        } catch where Self.isObjectAlreadyExists(error) {
+            AppLogger.shared.info("Encrypted image already uploaded: \(path)", category: .network)
+        }
         return path
     }
-    
+
     public func downloadImage(path: String) async throws -> Data {
-        return try await getClient().storage
+        try await getClient().storage
             .from("clipboard-images")
             .download(path: path)
+    }
+
+    private static func isObjectAlreadyExists(_ error: Error) -> Bool {
+        let message = String(describing: error).lowercased()
+        return message.contains("already exists")
+            || message.contains("duplicate")
+            || message.contains("409")
+    }
+}
+
+public struct ClipboardDeviceRecord: Decodable {
+    public let channelId: String
+    public let deviceId: UUID
+    public let profileCiphertext: String
+    public let profileVersion: Int16
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case channelId = "channel_id"
+        case deviceId = "device_id"
+        case profileCiphertext = "profile_ciphertext"
+        case profileVersion = "profile_version"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        channelId = try container.decode(String.self, forKey: .channelId)
+        deviceId = try container.decode(UUID.self, forKey: .deviceId)
+        profileCiphertext = try container.decode(String.self, forKey: .profileCiphertext)
+        profileVersion = try container.decode(Int16.self, forKey: .profileVersion)
+        createdAt = try ServerDate.decode(from: container, forKey: .createdAt)
+        updatedAt = try ServerDate.decode(from: container, forKey: .updatedAt)
     }
 }
 
 public struct ClipboardItemRecord: Decodable {
     public let id: UUID
     public let channelId: String
-    public let deviceId: String
+    public let deviceId: UUID
     public let kind: String
+    public let payloadVersion: Int16
     public let ciphertext: String?
-    public let imageUrl: String?
-    public let metadata: String?
-    public let deviceName: String?
+    public let imagePath: String?
+    public let thumbnailCiphertext: String?
+    public let mimeType: String?
     public let createdAt: Date
-    
+
     enum CodingKeys: String, CodingKey {
         case id
         case channelId = "channel_id"
         case deviceId = "device_id"
         case kind
+        case payloadVersion = "payload_version"
         case ciphertext
-        case imageUrl = "image_url"
-        case metadata
-        case deviceName = "device_name"
-        case createdAtString = "created_at"
+        case imagePath = "image_path"
+        case thumbnailCiphertext = "thumbnail_ciphertext"
+        case mimeType = "mime_type"
+        case createdAt = "created_at"
     }
-    
+
+    public init(
+        id: UUID,
+        channelId: String,
+        deviceId: UUID,
+        kind: String,
+        payloadVersion: Int16 = 1,
+        ciphertext: String? = nil,
+        imagePath: String? = nil,
+        thumbnailCiphertext: String? = nil,
+        mimeType: String? = nil,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.channelId = channelId
+        self.deviceId = deviceId
+        self.kind = kind
+        self.payloadVersion = payloadVersion
+        self.ciphertext = ciphertext
+        self.imagePath = imagePath
+        self.thumbnailCiphertext = thumbnailCiphertext
+        self.mimeType = mimeType
+        self.createdAt = createdAt
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         channelId = try container.decode(String.self, forKey: .channelId)
-        deviceId = try container.decode(String.self, forKey: .deviceId)
+        deviceId = try container.decode(UUID.self, forKey: .deviceId)
         kind = try container.decode(String.self, forKey: .kind)
+        payloadVersion = try container.decode(Int16.self, forKey: .payloadVersion)
         ciphertext = try container.decodeIfPresent(String.self, forKey: .ciphertext)
-        imageUrl = try container.decodeIfPresent(String.self, forKey: .imageUrl)
-        metadata = try container.decodeIfPresent(String.self, forKey: .metadata)
-        deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
-        
-        let dateString = try container.decode(String.self, forKey: .createdAtString)
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = formatter.date(from: dateString) {
-            createdAt = d
-        } else {
-            formatter.formatOptions = [.withInternetDateTime]
-            if let d = formatter.date(from: dateString) {
-                createdAt = d
-            } else {
-                throw DecodingError.dataCorruptedError(forKey: .createdAtString, in: container, debugDescription: "Expected date string to be ISO8601-formatted")
-            }
+        imagePath = try container.decodeIfPresent(String.self, forKey: .imagePath)
+        thumbnailCiphertext = try container.decodeIfPresent(String.self, forKey: .thumbnailCiphertext)
+        mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
+        createdAt = try ServerDate.decode(from: container, forKey: .createdAt)
+    }
+}
+
+private enum ServerDate {
+    static func decode<Key: CodingKey>(
+        from container: KeyedDecodingContainer<Key>,
+        forKey key: Key
+    ) throws -> Date {
+        let value = try container.decode(String.self, forKey: key)
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) {
+            return date
         }
+        let standard = ISO8601DateFormatter()
+        if let date = standard.date(from: value) {
+            return date
+        }
+        throw DecodingError.dataCorruptedError(
+            forKey: key,
+            in: container,
+            debugDescription: "Invalid ISO-8601 date: \(value)"
+        )
+    }
+}
+
+public enum ClipboardRepositoryError: LocalizedError {
+    case registeredDeviceMissing
+
+    public var errorDescription: String? {
+        "The server accepted the device registration but did not return its profile."
     }
 }

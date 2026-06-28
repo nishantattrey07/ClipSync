@@ -51,9 +51,26 @@ public final class SupabaseManager {
             struct PingParams: Encodable {
                 let p_channel_id: String
                 let p_limit: Int
-                let p_after_id: UUID?
+                let p_before_timestamp: String?
+                let p_before_id: UUID?
+                let p_device_id: UUID?
             }
-            _ = try await client.rpc("get_clipboard_items", params: PingParams(p_channel_id: "test", p_limit: 1, p_after_id: nil)).execute()
+            let testChannelId = String(repeating: "0", count: 64)
+            _ = try await client.rpc(
+                "get_clipboard_items_paginated",
+                params: PingParams(
+                    p_channel_id: testChannelId,
+                    p_limit: 1,
+                    p_before_timestamp: nil,
+                    p_before_id: nil,
+                    p_device_id: nil
+                )
+            ).execute()
+            struct DeviceParams: Encodable { let p_channel_id: String }
+            _ = try await client.rpc(
+                "get_clipboard_devices",
+                params: DeviceParams(p_channel_id: testChannelId)
+            ).execute()
             result.projectReachable = true
             result.rpcsExist = true
         } catch {
@@ -119,7 +136,7 @@ public final class SupabaseManager {
         let description = String(describing: error).lowercased()
         return description.contains("pgrst202")
             || description.contains("could not find the function")
-            || description.contains("function public.get_clipboard_items")
+            || description.contains("function public.get_clipboard")
             || description.contains("schema cache")
     }
 }

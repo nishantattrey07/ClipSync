@@ -301,7 +301,7 @@ struct PopoverRowView: View {
     
     private static func computeDetectedURL(item: LocalClipboardItem) -> URL? {
         guard item.kind == "text" else { return nil }
-        let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = computeFullText(item: item).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text),
               let scheme = url.scheme,
               ["http", "https"].contains(scheme.lowercased()),
@@ -649,6 +649,19 @@ struct CloudRowView: View {
     @State private var isHoveringImage = false
     @State private var fullImageData: Data?
     @State private var isBookmarking = false
+
+    private var detectedURL: URL? {
+        guard item.kind == "text",
+              let rawData = item.rawData,
+              let text = String(data: rawData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
     
     var body: some View {
         let localState = syncEngine.sharedItemLocalState(id: item.id)
@@ -687,6 +700,10 @@ struct CloudRowView: View {
                     .font(.system(size: 13))
                     .lineLimit(2)
                     .foregroundColor(.primary)
+
+                if let detectedURL {
+                    URLPreviewView(url: detectedURL)
+                }
                 
                 HStack {
                     Text(ClipboardDateFormatting.rowTime(item.timestamp))
@@ -771,24 +788,62 @@ struct EmptyTabView: View {
 
 struct URLPreviewView: View {
     let url: URL
+    @State private var metadata: URLPreviewMetadata?
+    @State private var isLoading = true
     
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "globe")
-                .font(.system(size: 12))
-                .foregroundColor(.blue)
-                .frame(width: 16, height: 16)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(url.host ?? url.absoluteString)
-                    .font(.system(size: 10))
-                    .foregroundColor(.blue)
-                    .lineLimit(1)
+        Button {
+            NSWorkspace.shared.open(url)
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if let icon = metadata?.icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .scaledToFit()
+                    } else {
+                        Image(systemName: "globe")
+                            .font(.system(size: 12))
+                            .foregroundColor(.blue)
+                    }
+                }
+                .frame(width: 18, height: 18)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(metadata?.title ?? url.host(percentEncoded: false) ?? url.absoluteString)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+
+                    Text(metadata?.host ?? url.host(percentEncoded: false) ?? url.absoluteString)
+                        .font(.system(size: 9))
+                        .foregroundColor(.blue)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 2)
+
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .padding(6)
         .background(Color.blue.opacity(0.06))
         .cornerRadius(6)
+        .help("Open \(url.absoluteString)")
+        .task(id: url.absoluteString) {
+            isLoading = true
+            metadata = await URLPreviewStore.shared.metadata(for: url)
+            isLoading = false
+        }
     }
 }
 

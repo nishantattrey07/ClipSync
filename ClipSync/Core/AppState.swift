@@ -50,7 +50,12 @@ public final class AppState: ObservableObject {
                     }
                     
                     let keys = try KeyDerivation.deriveKeys(from: secret)
-                    
+                    DeviceDirectoryStore.shared.configure(keys: keys)
+                    try await DeviceDirectoryStore.shared.registerCurrentDevice(
+                        ownerName: Preferences.shared.deviceName
+                    )
+                    try await DeviceDirectoryStore.shared.refresh()
+
                     self.derivedKeys = keys
                     self.state = .configured
                     self.isConnected = true
@@ -68,7 +73,7 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func configure(url: String, key: String, secret: String) async throws {
+    public func configure(url: String, key: String, secret: String, deviceName: String) async throws {
         self.state = .connecting
         
         // 1. Save to Keychain in a single read/write cycle
@@ -96,6 +101,11 @@ public final class AppState: ObservableObject {
             
             // 4. Derive keys
             let keys = try KeyDerivation.deriveKeys(from: secret)
+            let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty else { throw DeviceDirectoryError.emptyName }
+            DeviceDirectoryStore.shared.configure(keys: keys)
+            try await DeviceDirectoryStore.shared.registerCurrentDevice(ownerName: cleanName)
+            try await DeviceDirectoryStore.shared.refresh()
             self.derivedKeys = keys
             
             self.state = .configured
@@ -119,6 +129,7 @@ public final class AppState: ObservableObject {
         }
         
         Preferences.shared.isConfigured = false
+        DeviceDirectoryStore.shared.resetConnection()
         self.derivedKeys = nil
         self.isConnected = false
         self.state = .unconfigured

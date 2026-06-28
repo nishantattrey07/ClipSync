@@ -9,17 +9,15 @@ public final class CatchUpManager {
     /// On first run (no stored ID), fetches the last 50 items.
     /// After processing, the caller should update `SyncCursorStore`.
     public func catchUp(
-        channelId: String,
-        deviceId: String
+        channelId: String
     ) async throws -> [ClipboardItemRecord] {
         let cursor = SyncCursorStore.shared.load()
         let lastSeenId = cursor?.id ?? Preferences.shared.lastSeenItemId.flatMap(UUID.init(uuidString:))
 
         guard let cursor else {
-            let items = try await ClipboardRepository.shared.getClipboardItems(
+            let items = try await ClipboardRepository.shared.fetchCloudItems(
                 channelId: channelId,
-                limit: 50,
-                afterId: nil
+                limit: 50
             )
             AppLogger.shared.info(
                 "CatchUp: first sync fetched \(items.count) recent items",
@@ -30,6 +28,7 @@ public final class CatchUpManager {
 
         var items: [ClipboardItemRecord] = []
         var beforeTimestamp: Date?
+        var beforeId: UUID?
 
         // Walk newest-to-oldest until the saved cursor boundary is reached. This
         // prevents more than 50 missed records from being skipped permanently.
@@ -37,31 +36,39 @@ public final class CatchUpManager {
             let page = try await ClipboardRepository.shared.fetchCloudItems(
                 channelId: channelId,
                 limit: 50,
-                beforeTimestamp: beforeTimestamp
+                beforeTimestamp: beforeTimestamp,
+                beforeId: beforeId
             )
             guard !page.isEmpty else { break }
 
             items.append(contentsOf: page.filter { record in
-                record.id != cursor.id && record.createdAt >= cursor.createdAt
+                Self.isNewer(timestamp: record.createdAt, id: record.id, than: cursor)
             })
 
             let reachedCursor = page.contains { record in
-                record.id == cursor.id || record.createdAt < cursor.createdAt
+                record.id == cursor.id
+                    || record.createdAt < cursor.createdAt
+                    || (record.createdAt == cursor.createdAt
+                        && record.id.uuidString < cursor.id.uuidString)
             }
             if reachedCursor || page.count < 50 { break }
 
-            guard let oldestTimestamp = page.last?.createdAt,
-                  oldestTimestamp != beforeTimestamp else {
+            guard let oldest = page.last,
+                  oldest.createdAt != beforeTimestamp || oldest.id != beforeId else {
                 break
             }
-            beforeTimestamp = oldestTimestamp
+            beforeTimestamp = oldest.createdAt
+            beforeId = oldest.id
         }
 
         // A record can only appear once, but de-duplicate defensively if the cloud
         // changes while pages are being fetched.
         var seenIds = Set<UUID>()
         items = items.filter { seenIds.insert($0.id).inserted }
-            .sorted { $0.createdAt > $1.createdAt }
+            .sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+                return $0.id.uuidString > $1.id.uuidString
+            }
 
         AppLogger.shared.info(
             "CatchUp: fetched \(items.count) items (afterId: \(lastSeenId?.uuidString ?? "nil"))",
@@ -69,5 +76,10 @@ public final class CatchUpManager {
         )
 
         return items
+    }
+
+    static func isNewer(timestamp: Date, id: UUID, than cursor: SyncCursor) -> Bool {
+        timestamp > cursor.createdAt
+            || (timestamp == cursor.createdAt && id.uuidString > cursor.id.uuidString)
     }
 }

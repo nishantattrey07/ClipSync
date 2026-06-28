@@ -15,6 +15,9 @@ public final class SyncEngine: ObservableObject {
     @Published public var syncStatus: SyncStatus = .idle
     @Published public var lastSyncedItem: ClipboardItemRecord?
     @Published public var activeItemId: UUID?
+
+    public let sharedStore = SharedItemsStore.shared
+    public let deviceDirectory = DeviceDirectoryStore.shared
     
     public var onLocalItemCopied: ((LocalClipboardItem) -> UUID?)?
     public var modelContext: SwiftData.ModelContext?
@@ -34,8 +37,8 @@ public final class SyncEngine: ObservableObject {
     struct UploadSnapshot {
         let id: UUID
         let kind: String
-        let sourceDevice: String
         let rawData: Data
+        let thumbnailData: Data?
         let mimeType: String?
     }
     
@@ -46,8 +49,13 @@ public final class SyncEngine: ObservableObject {
         
         realtimeManager.onItemReceived = { [weak self] item in
             Task { @MainActor in
+                self?.sharedStore.applyRealtime(item)
                 await self?.handleIncomingItem(item)
             }
+        }
+
+        realtimeManager.onDeviceProfileChanged = { [weak self] device in
+            self?.deviceDirectory.applyRealtime(device)
         }
         
         realtimeManager.onReconnected = { [weak self] in
@@ -65,14 +73,17 @@ public final class SyncEngine: ObservableObject {
     public func startRemoteSync() {
         AppLogger.shared.info("startRemoteSync called", category: .sync)
         guard !isRunning else { return } // Idempotent start
-        isRunning = true
-        
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        isRunning = true
         let channelIdStr = derivedKeys.channelId
+        sharedStore.configure(keys: derivedKeys)
+        deviceDirectory.configure(keys: derivedKeys)
         
         Task {
             do {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
+                try await deviceDirectory.refresh()
+                await sharedStore.loadInitial()
                 try await catchUpAndStoreMissedItems(channelId: channelIdStr, derivedKeys: derivedKeys)
                 
             } catch {
@@ -94,6 +105,7 @@ public final class SyncEngine: ObservableObject {
         Task {
             await realtimeManager.unsubscribe()
         }
+        sharedStore.resetConnection()
     }
     
     private func handleClipboardChange(_ content: ClipboardContent) {
@@ -115,6 +127,8 @@ public final class SyncEngine: ObservableObject {
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
         
         do {
+            try await deviceDirectory.refresh()
+            await sharedStore.loadInitial(deviceFilter: sharedStore.deviceFilter)
             try await catchUpAndStoreMissedItems(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
         } catch {
             syncStatus = .error(error.localizedDescription)
@@ -122,8 +136,8 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func catchUpAndStoreMissedItems(channelId: String, derivedKeys: DerivedKeys) async throws {
-        let deviceId = Preferences.shared.deviceId
-        let missedItems = try await catchUpManager.catchUp(channelId: channelId, deviceId: deviceId)
+        let deviceId = DeviceIdentityStore.shared.deviceId
+        let missedItems = try await catchUpManager.catchUp(channelId: channelId)
         
         for item in missedItems {
             // Don't filter by deviceId here. If the user cleared local data,
@@ -139,8 +153,8 @@ public final class SyncEngine: ObservableObject {
                let decryptedText = String(data: decryptedData, encoding: .utf8) {
                 preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
                 rawText = decryptedText
-            } else if item.kind == "image", let imageUrl = item.imageUrl {
-                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+            } else if item.kind == "image", let imagePath = item.imagePath {
+                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imagePath),
                    let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
                     rawData = decryptedData
                     thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
@@ -153,15 +167,15 @@ public final class SyncEngine: ObservableObject {
                 id: item.id,
                 kind: item.kind,
                 preview: preview,
-                sourceDevice: item.deviceId,
+                sourceDevice: item.deviceId.uuidString,
                 timestamp: item.createdAt,
-                isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
+                isFromThisDevice: item.deviceId == deviceId,
                 syncState: "synced",
                 contentHash: storedData.flatMap(Self.stableContentHash),
                 isBookmarked: false,
                 rawData: storedData,
                 thumbnailData: thumbnailData,
-                mimeType: item.metadata
+                mimeType: item.mimeType
             )
             
             _ = self.onLocalItemCopied?(incomingItem)
@@ -185,7 +199,7 @@ public final class SyncEngine: ObservableObject {
         // 1. Unconditionally create and save the local item
         let itemId = UUID()
         self.activeItemId = itemId
-        let deviceId = Preferences.shared.deviceId
+        let deviceId = DeviceIdentityStore.shared.deviceId
         
         let kindStr: String
         let previewStr: String
@@ -218,7 +232,7 @@ public final class SyncEngine: ObservableObject {
             id: itemId,
             kind: kindStr,
             preview: previewStr,
-            sourceDevice: deviceId,
+            sourceDevice: deviceId.uuidString,
             timestamp: Date(),
             isFromThisDevice: true,
             syncState: "local",
@@ -269,14 +283,14 @@ public final class SyncEngine: ObservableObject {
         let snapshot = UploadSnapshot(
             id: item.id,
             kind: item.kind,
-            sourceDevice: item.sourceDevice,
             rawData: rawData,
+            thumbnailData: item.thumbnailData,
             mimeType: item.mimeType
         )
         
         let channelId = derivedKeys.channelId
         let encryptionKey = derivedKeys.encryptionKey
-        let deviceName = Host.current().localizedName ?? Preferences.shared.deviceName
+        let identity = DeviceIdentityStore.shared.identity
         
         let task = Task {
             var lastError: Error?
@@ -292,26 +306,33 @@ public final class SyncEngine: ObservableObject {
                         try await ClipboardRepository.shared.insertClipboardItem(
                             id: snapshot.id,
                             channelId: channelId,
-                            deviceId: snapshot.sourceDevice,
+                            deviceId: identity.deviceId,
+                            deviceSecret: identity.secret,
                             kind: "text",
+                            payloadVersion: 1,
                             ciphertext: ciphertext,
-                            imageUrl: nil,
-                            metadata: nil,
-                            deviceName: deviceName
+                            imagePath: nil,
+                            thumbnailCiphertext: nil,
+                            mimeType: nil
                         )
                     } else if snapshot.kind == "image" {
                         let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
                         let storagePath = try await ClipboardRepository.shared.uploadImage(id: snapshot.id, data: encryptedData)
+                        let encryptedThumbnail = try snapshot.thumbnailData.map {
+                            try Encryption.encrypt($0, using: encryptionKey).base64EncodedString()
+                        }
                         
                         try await ClipboardRepository.shared.insertClipboardItem(
                             id: snapshot.id,
                             channelId: channelId,
-                            deviceId: snapshot.sourceDevice,
+                            deviceId: identity.deviceId,
+                            deviceSecret: identity.secret,
                             kind: "image",
+                            payloadVersion: 1,
                             ciphertext: nil,
-                            imageUrl: storagePath,
-                            metadata: snapshot.mimeType,
-                            deviceName: deviceName
+                            imagePath: storagePath,
+                            thumbnailCiphertext: encryptedThumbnail,
+                            mimeType: snapshot.mimeType
                         )
                     }
                     
@@ -357,7 +378,7 @@ public final class SyncEngine: ObservableObject {
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
         
         // Prevent echo
-        let deviceId = Preferences.shared.deviceId
+        let deviceId = DeviceIdentityStore.shared.deviceId
         if item.deviceId == deviceId { return }
         
         syncStatus = .receiving
@@ -381,9 +402,9 @@ public final class SyncEngine: ObservableObject {
                 // NOTE: RTF formatting is not synced — only plaintext is transmitted.
                 // The receiving device gets plain text; this is a known limitation.
                 
-            } else if item.kind == "image", let imageUrl = item.imageUrl {
+            } else if item.kind == "image", let imagePath = item.imagePath {
                 previewStr = "Received Image"
-                let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imageUrl)
+                let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imagePath)
                 let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
                 
                 rawData = decryptedData
@@ -399,7 +420,7 @@ public final class SyncEngine: ObservableObject {
                 id: item.id,
                 kind: item.kind,
                 preview: previewStr,
-                sourceDevice: item.deviceId,
+                sourceDevice: item.deviceId.uuidString,
                 timestamp: item.createdAt,
                 isFromThisDevice: false,
                 syncState: "synced",
@@ -408,7 +429,7 @@ public final class SyncEngine: ObservableObject {
                 isBookmarked: false,
                 rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
                 thumbnailData: thumbnailData,
-                mimeType: item.metadata
+                mimeType: item.mimeType
             )
             
             // Already on @MainActor — call directly
@@ -434,73 +455,6 @@ public final class SyncEngine: ObservableObject {
     
     // MARK: - Cloud Restore & Browse
     
-    /// Represents a decrypted cloud item for UI display (not persisted to SwiftData)
-    public struct CloudItem: Identifiable {
-        public let id: UUID
-        public let kind: String
-        public let preview: String
-        public let deviceId: String
-        public let deviceName: String?
-        public let timestamp: Date
-        public let rawData: Data?
-        public let thumbnailData: Data?
-        public let mimeType: String?
-    }
-    
-    /// Fetches and decrypts cloud items for the Shared tab UI.
-    /// Returns decrypted items ready for display (not saved to local DB).
-    public func fetchCloudItemsForUI(
-        limit: Int = 50,
-        beforeTimestamp: Date? = nil,
-        deviceFilter: String? = nil
-    ) async throws -> [CloudItem] {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return [] }
-        let channelId = derivedKeys.channelId
-        
-        let records = try await ClipboardRepository.shared.fetchCloudItems(
-            channelId: channelId,
-            limit: limit,
-            beforeTimestamp: beforeTimestamp,
-            deviceId: deviceFilter
-        )
-        
-        var cloudItems: [CloudItem] = []
-        
-        for record in records {
-            var preview = record.kind == "text" ? "Encrypted Text" : "Encrypted Image"
-            var rawData: Data? = nil
-            var thumbnailData: Data? = nil
-            
-            if record.kind == "text", let ciphertext = record.ciphertext,
-               let encryptedData = Data(base64Encoded: ciphertext),
-               let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
-               let decryptedText = String(data: decryptedData, encoding: .utf8) {
-                preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
-                rawData = decryptedText.data(using: .utf8)
-            } else if record.kind == "image", let imageUrl = record.imageUrl {
-                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
-                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
-                    rawData = decryptedData
-                    thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
-                }
-            }
-            
-            cloudItems.append(CloudItem(
-                id: record.id,
-                kind: record.kind,
-                preview: preview,
-                deviceId: record.deviceId,
-                deviceName: record.deviceName,
-                timestamp: record.createdAt,
-                rawData: rawData,
-                thumbnailData: thumbnailData,
-                mimeType: record.metadata
-            ))
-        }
-        
-        return cloudItems
-    }
-    
     /// Restores cloud items into the local SwiftData database.
     /// Used by the Settings "Restore from Cloud" button and auto-restore on empty DB.
     public func restoreFromCloud(limit: Int = 50, since: Date? = nil) async -> Int {
@@ -510,6 +464,7 @@ public final class SyncEngine: ObservableObject {
         do {
             var allRecords: [ClipboardItemRecord] = []
             var lastTimestamp: Date? = nil
+            var lastId: UUID? = nil
             let pageSize = min(limit, 50)
             
             // Paginate to fetch up to `limit` items
@@ -520,7 +475,8 @@ public final class SyncEngine: ObservableObject {
                 let records = try await ClipboardRepository.shared.fetchCloudItems(
                     channelId: channelId,
                     limit: fetchLimit,
-                    beforeTimestamp: lastTimestamp
+                    beforeTimestamp: lastTimestamp,
+                    beforeId: lastId
                 )
                 
                 guard !records.isEmpty else { break }
@@ -538,6 +494,7 @@ public final class SyncEngine: ObservableObject {
                 
                 // Move pagination cursor to the oldest item in this page
                 lastTimestamp = records.last?.createdAt
+                lastId = records.last?.id
                 
                 // If we got fewer than requested, there are no more items
                 if records.count < fetchLimit { break }
@@ -557,8 +514,8 @@ public final class SyncEngine: ObservableObject {
                    let decryptedText = String(data: decryptedData, encoding: .utf8) {
                     preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
                     rawText = decryptedText
-                } else if record.kind == "image", let imageUrl = record.imageUrl {
-                    if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imageUrl),
+                } else if record.kind == "image", let imagePath = record.imagePath {
+                    if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imagePath),
                        let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
                         rawData = decryptedData
                         thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
@@ -569,16 +526,16 @@ public final class SyncEngine: ObservableObject {
                     id: record.id,
                     kind: record.kind,
                     preview: preview,
-                    sourceDevice: record.deviceId,
+                    sourceDevice: record.deviceId.uuidString,
                     timestamp: record.createdAt,
-                    isFromThisDevice: record.deviceId == Preferences.shared.deviceId,
+                    isFromThisDevice: record.deviceId == DeviceIdentityStore.shared.deviceId,
                     syncState: "synced",
                     contentHash: (record.kind == "text" ? rawText?.data(using: .utf8) : rawData)
                         .flatMap(Self.stableContentHash),
                     isBookmarked: false,
                     rawData: record.kind == "text" ? rawText?.data(using: .utf8) : rawData,
                     thumbnailData: thumbnailData,
-                    mimeType: record.metadata
+                    mimeType: record.mimeType
                 )
                 
                 // UUID dedup in onLocalItemCopied prevents duplicates
@@ -599,33 +556,97 @@ public final class SyncEngine: ObservableObject {
         }
     }
     
-    /// Copies a cloud item (not yet in local DB) to the clipboard.
-    public func copyCloudItemToClipboard(_ item: CloudItem) {
-        if item.kind == "text", let rawData = item.rawData, let str = String(data: rawData, encoding: .utf8) {
-            clipboardMonitor.writeToClipboard(.text(str, rtfData: nil))
-        } else if item.kind == "image", let rawData = item.rawData {
-            clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
+    public func copySharedItemToClipboard(id: UUID) async {
+        do {
+            let item = try await sharedStore.ensureFullContent(id: id)
+            if item.kind == "text", let rawData = item.rawData,
+               let string = String(data: rawData, encoding: .utf8) {
+                clipboardMonitor.writeToClipboard(.text(string, rtfData: nil))
+            } else if item.kind == "image", let rawData = item.rawData {
+                clipboardMonitor.writeToClipboard(
+                    .image(
+                        data: rawData,
+                        mimeType: item.mimeType ?? "image/jpeg",
+                        thumbnailData: item.thumbnailData
+                    )
+                )
+            }
+            NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
+        } catch {
+            syncStatus = .error(error.localizedDescription)
         }
-        NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
     }
-    
-    /// Downloads a cloud item into the local SwiftData database.
-    public func downloadCloudItemToLocal(_ item: CloudItem) {
-        let localItem = LocalClipboardItem(
-            id: item.id,
-            kind: item.kind,
-            preview: item.preview,
-            sourceDevice: item.deviceId,
-            timestamp: item.timestamp,
-            isFromThisDevice: item.deviceId == Preferences.shared.deviceId,
-            syncState: "synced",
-            contentHash: item.rawData.flatMap(Self.stableContentHash),
-            isBookmarked: false,
-            rawData: item.rawData,
-            thumbnailData: item.thumbnailData,
-            mimeType: item.mimeType
+
+    public func bookmarkSharedItem(id: UUID) async {
+        guard let context = modelContext else { return }
+        do {
+            let item = try await sharedStore.ensureFullContent(id: id)
+            let itemId = item.id
+            if let existing = try context.fetch(
+                FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
+            ).first {
+                existing.isBookmarked = true
+                existing.rawData = existing.rawData ?? item.rawData
+                existing.thumbnailData = existing.thumbnailData ?? item.thumbnailData
+                saveContext(context, message: "Failed to bookmark shared item")
+                return
+            }
+
+            let localItem = LocalClipboardItem(
+                id: item.id,
+                kind: item.kind,
+                preview: item.preview,
+                sourceDevice: item.deviceId.uuidString,
+                timestamp: item.timestamp,
+                isFromThisDevice: item.deviceId == DeviceIdentityStore.shared.deviceId,
+                syncState: "synced",
+                contentHash: item.rawData.flatMap(Self.stableContentHash),
+                isBookmarked: true,
+                rawData: item.rawData,
+                thumbnailData: item.thumbnailData,
+                mimeType: item.mimeType
+            )
+            guard let persistedId = onLocalItemCopied?(localItem),
+                  let persisted = try context.fetch(
+                    FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == persistedId })
+                  ).first else {
+                throw SharedItemsError.contentUnavailable
+            }
+            persisted.isBookmarked = true
+            saveContext(context, message: "Failed to persist shared bookmark")
+        } catch {
+            syncStatus = .error(error.localizedDescription)
+        }
+    }
+
+    public func isSharedItemAvailableLocally(id: UUID) -> Bool {
+        sharedItemLocalState(id: id).available
+    }
+
+    public func isSharedItemBookmarked(id: UUID) -> Bool {
+        sharedItemLocalState(id: id).bookmarked
+    }
+
+    public func sharedItemLocalState(id: UUID) -> (available: Bool, bookmarked: Bool) {
+        let item = localItem(matchingSharedId: id)
+        return (item != nil, item?.isBookmarked == true)
+    }
+
+    private func localItem(matchingSharedId id: UUID) -> LocalClipboardItem? {
+        guard let context = modelContext else { return nil }
+        let idMatches = try? context.fetch(
+            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == id })
         )
-        _ = self.onLocalItemCopied?(localItem)
+        if let item = idMatches?.first { return item }
+
+        guard let sharedItem = sharedStore.item(id: id), let rawData = sharedItem.rawData else {
+            return nil
+        }
+        let kind = sharedItem.kind
+        let candidates = try? context.fetch(
+            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.kind == kind })
+        )
+        return candidates?.first { $0.rawData == rawData }
     }
 
     private func saveContext(_ context: ModelContext, message: String) {

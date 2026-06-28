@@ -1,0 +1,285 @@
+create extension if not exists pgcrypto with schema extensions;
+
+drop function if exists public.get_clipboard_items(text, integer, uuid);
+drop function if exists public.get_clipboard_items_paginated(text, integer, timestamptz, text);
+drop function if exists public.insert_clipboard_item(uuid, text, text, text, text, text, text, text, text, text);
+drop function if exists public.register_clipboard_device(text, uuid, text, smallint, text);
+drop function if exists public.get_clipboard_devices(text);
+drop function if exists public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text);
+drop function if exists public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid);
+
+drop table if exists public.clipboard_device_credentials cascade;
+drop table if exists public.clipboard_items cascade;
+drop table if exists public.clipboard_devices cascade;
+
+create table public.clipboard_devices (
+    channel_id text not null,
+    device_id uuid not null,
+    profile_ciphertext text not null,
+    profile_version smallint not null default 1 check (profile_version > 0),
+    created_at timestamptz not null default timezone('utc', now()),
+    updated_at timestamptz not null default timezone('utc', now()),
+    primary key (channel_id, device_id)
+);
+
+create table public.clipboard_device_credentials (
+    channel_id text not null,
+    device_id uuid not null,
+    secret_hash bytea not null,
+    primary key (channel_id, device_id),
+    foreign key (channel_id, device_id)
+        references public.clipboard_devices(channel_id, device_id)
+        on delete cascade
+);
+
+create table public.clipboard_items (
+    id uuid primary key,
+    channel_id text not null,
+    device_id uuid not null,
+    kind text not null check (kind in ('text', 'image')),
+    payload_version smallint not null default 1 check (payload_version > 0),
+    ciphertext text,
+    image_path text,
+    thumbnail_ciphertext text,
+    mime_type text,
+    created_at timestamptz not null default timezone('utc', now()),
+    foreign key (channel_id, device_id)
+        references public.clipboard_devices(channel_id, device_id),
+    check (
+        (kind = 'text' and ciphertext is not null and image_path is null)
+        or
+        (kind = 'image' and image_path is not null and ciphertext is null)
+    )
+);
+
+create index clipboard_items_channel_cursor_idx
+    on public.clipboard_items(channel_id, created_at desc, id desc);
+
+create index clipboard_items_channel_device_cursor_idx
+    on public.clipboard_items(channel_id, device_id, created_at desc, id desc);
+
+alter table public.clipboard_devices enable row level security;
+alter table public.clipboard_device_credentials enable row level security;
+alter table public.clipboard_items enable row level security;
+
+revoke all on public.clipboard_devices from public, anon, authenticated;
+revoke all on public.clipboard_device_credentials from public, anon, authenticated;
+revoke all on public.clipboard_items from public, anon, authenticated;
+
+grant select on public.clipboard_devices to anon, authenticated;
+grant select on public.clipboard_items to anon, authenticated;
+
+create policy "Encrypted device profiles are readable"
+    on public.clipboard_devices
+    for select
+    to anon, authenticated
+    using (true);
+
+create policy "Encrypted clipboard items are readable"
+    on public.clipboard_items
+    for select
+    to anon, authenticated
+    using (true);
+
+create or replace function public.register_clipboard_device(
+    p_channel_id text,
+    p_device_id uuid,
+    p_profile_ciphertext text,
+    p_profile_version smallint,
+    p_device_secret text
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_secret_hash bytea;
+    v_stored_hash bytea;
+begin
+    if length(p_channel_id) <> 64 then
+        raise exception 'Invalid channel identifier' using errcode = '22023';
+    end if;
+    if p_profile_ciphertext is null or p_profile_ciphertext = '' then
+        raise exception 'Encrypted device profile is required' using errcode = '22023';
+    end if;
+    if p_device_secret is null or length(p_device_secret) < 43 then
+        raise exception 'Invalid device credential' using errcode = '22023';
+    end if;
+
+    v_secret_hash := extensions.digest(convert_to(p_device_secret, 'UTF8'), 'sha256');
+
+    insert into public.clipboard_devices (
+        channel_id, device_id, profile_ciphertext, profile_version
+    ) values (
+        p_channel_id, p_device_id, p_profile_ciphertext, p_profile_version
+    ) on conflict (channel_id, device_id) do nothing;
+
+    insert into public.clipboard_device_credentials (
+        channel_id, device_id, secret_hash
+    ) values (
+        p_channel_id, p_device_id, v_secret_hash
+    ) on conflict (channel_id, device_id) do nothing;
+
+    select credentials.secret_hash
+      into v_stored_hash
+      from public.clipboard_device_credentials as credentials
+     where credentials.channel_id = p_channel_id
+       and credentials.device_id = p_device_id;
+
+    if v_stored_hash is null or v_stored_hash <> v_secret_hash then
+        raise exception 'Device credential rejected' using errcode = '42501';
+    end if;
+
+    update public.clipboard_devices as devices
+       set profile_ciphertext = p_profile_ciphertext,
+           profile_version = p_profile_version,
+           updated_at = timezone('utc', now())
+     where devices.channel_id = p_channel_id
+       and devices.device_id = p_device_id;
+end;
+$$;
+
+create or replace function public.get_clipboard_devices(
+    p_channel_id text
+)
+returns setof public.clipboard_devices
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select devices.*
+      from public.clipboard_devices as devices
+     where devices.channel_id = p_channel_id
+     order by devices.created_at asc, devices.device_id asc;
+$$;
+
+create or replace function public.insert_clipboard_item(
+    p_id uuid,
+    p_channel_id text,
+    p_device_id uuid,
+    p_device_secret text,
+    p_kind text,
+    p_payload_version smallint,
+    p_ciphertext text default null,
+    p_image_path text default null,
+    p_thumbnail_ciphertext text default null,
+    p_mime_type text default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_authorized boolean;
+begin
+    select exists (
+        select 1
+          from public.clipboard_device_credentials as credentials
+         where credentials.channel_id = p_channel_id
+           and credentials.device_id = p_device_id
+           and credentials.secret_hash = extensions.digest(
+               convert_to(p_device_secret, 'UTF8'), 'sha256'
+           )
+    ) into v_authorized;
+
+    if not v_authorized then
+        raise exception 'Device credential rejected' using errcode = '42501';
+    end if;
+
+    insert into public.clipboard_items (
+        id,
+        channel_id,
+        device_id,
+        kind,
+        payload_version,
+        ciphertext,
+        image_path,
+        thumbnail_ciphertext,
+        mime_type
+    ) values (
+        p_id,
+        p_channel_id,
+        p_device_id,
+        p_kind,
+        p_payload_version,
+        p_ciphertext,
+        p_image_path,
+        p_thumbnail_ciphertext,
+        p_mime_type
+    );
+end;
+$$;
+
+create or replace function public.get_clipboard_items_paginated(
+    p_channel_id text,
+    p_limit integer default 50,
+    p_before_timestamp timestamptz default null,
+    p_before_id uuid default null,
+    p_device_id uuid default null
+)
+returns setof public.clipboard_items
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select items.*
+      from public.clipboard_items as items
+     where items.channel_id = p_channel_id
+       and (p_device_id is null or items.device_id = p_device_id)
+       and (
+           p_before_timestamp is null
+           or items.created_at < p_before_timestamp
+           or (
+               items.created_at = p_before_timestamp
+               and p_before_id is not null
+               and items.id < p_before_id
+           )
+       )
+     order by items.created_at desc, items.id desc
+     limit greatest(1, least(p_limit, 100));
+$$;
+
+revoke execute on function public.register_clipboard_device(text, uuid, text, smallint, text)
+    from public;
+revoke execute on function public.get_clipboard_devices(text)
+    from public;
+revoke execute on function public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text)
+    from public;
+revoke execute on function public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid)
+    from public;
+
+grant execute on function public.register_clipboard_device(text, uuid, text, smallint, text)
+    to anon, authenticated;
+grant execute on function public.get_clipboard_devices(text)
+    to anon, authenticated;
+grant execute on function public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text)
+    to anon, authenticated;
+grant execute on function public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid)
+    to anon, authenticated;
+
+alter publication supabase_realtime add table public.clipboard_devices;
+alter publication supabase_realtime add table public.clipboard_items;
+
+insert into storage.buckets (id, name, public)
+values ('clipboard-images', 'clipboard-images', false)
+on conflict (id) do update set public = excluded.public;
+
+drop policy if exists "Allow all access to clipboard-images" on storage.objects;
+drop policy if exists "ClipSync encrypted image insert" on storage.objects;
+drop policy if exists "ClipSync encrypted image select" on storage.objects;
+
+create policy "ClipSync encrypted image insert"
+    on storage.objects
+    for insert
+    to anon, authenticated
+    with check (bucket_id = 'clipboard-images');
+
+create policy "ClipSync encrypted image select"
+    on storage.objects
+    for select
+    to anon, authenticated
+    using (bucket_id = 'clipboard-images');

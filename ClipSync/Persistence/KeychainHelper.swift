@@ -10,7 +10,7 @@ public final class KeychainHelper {
     
     private init() {}
     
-    public func save(key: String, value: String) throws {
+    private func save(key: String, value: String) throws {
         guard let data = value.data(using: .utf8) else {
             throw KeychainError.invalidData
         }
@@ -42,7 +42,7 @@ public final class KeychainHelper {
         }
     }
     
-    public func load(key: String) throws -> String? {
+    private func load(key: String) throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: key,
@@ -64,7 +64,7 @@ public final class KeychainHelper {
         return String(data: data, encoding: .utf8)
     }
     
-    public func delete(key: String) throws {
+    private func delete(key: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: key

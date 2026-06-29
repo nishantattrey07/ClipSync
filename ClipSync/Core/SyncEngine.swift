@@ -25,9 +25,11 @@ public final class SyncEngine: ObservableObject {
     private let clipboardMonitor = ClipboardMonitor()
     private let realtimeManager = RealtimeManager()
     private let catchUpManager = CatchUpManager()
+    private let inboundJournal = InboundItemJournal()
     
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     private var debounceTask: Task<Void, Never>?
+    private var isDrainingRealtimeJournal = false
     
     /// Retry configuration for failed uploads
     private static let maxRetryAttempts = 3
@@ -50,7 +52,7 @@ public final class SyncEngine: ObservableObject {
         realtimeManager.onItemReceived = { [weak self] item in
             Task { @MainActor in
                 self?.sharedStore.applyRealtime(item)
-                await self?.handleIncomingItem(item)
+                await self?.receiveRealtimeItem(item)
             }
         }
 
@@ -84,6 +86,7 @@ public final class SyncEngine: ObservableObject {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
                 try await deviceDirectory.refresh()
                 await sharedStore.loadInitial()
+                await drainRealtimeJournal(channelId: channelIdStr, derivedKeys: derivedKeys)
                 try await catchUpAndStoreMissedItems(channelId: channelIdStr, derivedKeys: derivedKeys)
                 
             } catch {
@@ -129,6 +132,7 @@ public final class SyncEngine: ObservableObject {
         do {
             try await deviceDirectory.refresh()
             await sharedStore.loadInitial(deviceFilter: sharedStore.deviceFilter)
+            await drainRealtimeJournal(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
             try await catchUpAndStoreMissedItems(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
         } catch {
             syncStatus = .error(error.localizedDescription)
@@ -136,55 +140,38 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func catchUpAndStoreMissedItems(channelId: String, derivedKeys: DerivedKeys) async throws {
-        let deviceId = DeviceIdentityStore.shared.deviceId
-        let missedItems = try await catchUpManager.catchUp(channelId: channelId)
-        
-        for item in missedItems {
-            // Don't filter by deviceId here. If the user cleared local data,
-            // they need to re-download their own previously uploaded items too.
-            var preview = item.kind == "text" ? "Received Text" : "Received Image"
-            var rawData: Data? = nil
-            var rawText: String? = nil
-            var thumbnailData: Data? = nil
-            
-            if item.kind == "text", let ciphertext = item.ciphertext,
-               let encryptedData = Data(base64Encoded: ciphertext),
-               let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
-               let decryptedText = String(data: decryptedData, encoding: .utf8) {
-                preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
-                rawText = decryptedText
-            } else if item.kind == "image", let imagePath = item.imagePath {
-                if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imagePath),
-                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
-                    rawData = decryptedData
-                    thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
+        var cursor = SyncCursorStore.shared.load(channelId: channelId)
+        var processedCount = 0
+
+        while true {
+            let page = try await catchUpManager.nextPage(channelId: channelId, after: cursor)
+            guard !page.isEmpty else { break }
+            try inboundJournal.enqueue(page)
+
+            for item in page {
+                do {
+                    try await persistIncomingItem(item, derivedKeys: derivedKeys)
+                    try inboundJournal.remove(id: item.id)
+                    saveCursor(for: item)
+                    cursor = SyncCursor(
+                        channelId: item.channelId,
+                        createdAt: item.createdAt,
+                        id: item.id
+                    )
+                    processedCount += 1
+                } catch {
+                    try? inboundJournal.markFailed(id: item.id, error: error)
+                    throw error
                 }
             }
 
-            let storedData = item.kind == "text" ? rawText?.data(using: .utf8) : rawData
-            
-            let incomingItem = LocalClipboardItem(
-                id: item.id,
-                kind: item.kind,
-                preview: preview,
-                sourceDevice: item.deviceId.uuidString,
-                timestamp: item.createdAt,
-                isFromThisDevice: item.deviceId == deviceId,
-                syncState: "synced",
-                contentHash: storedData.flatMap(Self.stableContentHash),
-                isBookmarked: false,
-                rawData: storedData,
-                thumbnailData: thumbnailData,
-                mimeType: item.mimeType
-            )
-            
-            _ = self.onLocalItemCopied?(incomingItem)
+            if page.count < CatchUpManager.pageSize { break }
         }
-        
-        // Items are sorted by createdAt DESC, so first item is newest.
-        if let newestItem = missedItems.first {
-            saveCursor(for: newestItem)
-        }
+
+        AppLogger.shared.info(
+            "Catch-up durably processed \(processedCount) items",
+            category: .sync
+        )
     }
     
     private func processOutbound(_ content: ClipboardContent) async {
@@ -374,72 +361,96 @@ public final class SyncEngine: ObservableObject {
         uploadTasks[itemId] = task
     }
     
-    private func handleIncomingItem(_ item: ClipboardItemRecord) async {
+    private func receiveRealtimeItem(_ item: ClipboardItemRecord) async {
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
-        
+
         // Prevent echo
         let deviceId = DeviceIdentityStore.shared.deviceId
         if item.deviceId == deviceId { return }
-        
-        syncStatus = .receiving
-        
+
         do {
-            var previewStr = "Received \(item.kind)"
-            var rawData: Data? = nil
-            var rawText: String? = nil
-            
-            var thumbnailData: Data? = nil
-            
-            if item.kind == "text", let ciphertext = item.ciphertext {
-                guard let encryptedData = Data(base64Encoded: ciphertext) else { throw NSError(domain: "", code: 0) }
-                let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
-                guard let decryptedText = String(data: decryptedData, encoding: .utf8) else { throw NSError(domain: "", code: 0) }
-                
-                previewStr = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
-                rawText = decryptedText
-                
-                // Intentionally NOT writing to clipboard automatically.
-                // NOTE: RTF formatting is not synced — only plaintext is transmitted.
-                // The receiving device gets plain text; this is a known limitation.
-                
-            } else if item.kind == "image", let imagePath = item.imagePath {
-                previewStr = "Received Image"
-                let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imagePath)
-                let decryptedData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
-                
-                rawData = decryptedData
-                thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
-                
-                // Intentionally NOT writing to clipboard automatically
-            }
-            
-            lastSyncedItem = item
-            syncStatus = .idle
-            
-            let incomingItem = LocalClipboardItem(
-                id: item.id,
-                kind: item.kind,
-                preview: previewStr,
-                sourceDevice: item.deviceId.uuidString,
-                timestamp: item.createdAt,
-                isFromThisDevice: false,
-                syncState: "synced",
-                contentHash: (item.kind == "text" ? rawText?.data(using: .utf8) : rawData)
-                    .flatMap(Self.stableContentHash),
-                isBookmarked: false,
-                rawData: item.kind == "text" ? rawText?.data(using: .utf8) : rawData,
-                thumbnailData: thumbnailData,
-                mimeType: item.mimeType
-            )
-            
-            // Already on @MainActor — call directly
-            _ = self.onLocalItemCopied?(incomingItem)
-            
-            // Update catch-up cursor so we don't re-fetch this item on reconnect
-            saveCursor(for: item)
+            try inboundJournal.enqueue([item])
         } catch {
-            syncStatus = .error(error.localizedDescription)
+            syncStatus = .error("Could not journal incoming item: \(error.localizedDescription)")
+            return
         }
+
+        await drainRealtimeJournal(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
+    }
+
+    private func drainRealtimeJournal(channelId: String, derivedKeys: DerivedKeys) async {
+        guard !isDrainingRealtimeJournal else { return }
+        isDrainingRealtimeJournal = true
+        defer { isDrainingRealtimeJournal = false }
+
+        var attemptedIds = Set<UUID>()
+        while let entry = inboundJournal.pending(channelId: channelId)
+            .first(where: { !attemptedIds.contains($0.record.id) }) {
+            attemptedIds.insert(entry.record.id)
+            do {
+                try await persistIncomingItem(entry.record, derivedKeys: derivedKeys)
+                try inboundJournal.remove(id: entry.record.id)
+            } catch {
+                try? inboundJournal.markFailed(id: entry.record.id, error: error)
+                syncStatus = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    private func persistIncomingItem(
+        _ item: ClipboardItemRecord,
+        derivedKeys: DerivedKeys
+    ) async throws {
+        syncStatus = .receiving
+
+        let rawData: Data
+        let preview: String
+        let thumbnailData: Data?
+
+        switch item.kind {
+        case "text":
+            guard let ciphertext = item.ciphertext,
+                  let encryptedData = Data(base64Encoded: ciphertext) else {
+                throw InboundSyncError.invalidTextPayload
+            }
+            rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            guard let text = String(data: rawData, encoding: .utf8) else {
+                throw InboundSyncError.invalidTextPayload
+            }
+            preview = text.count > 100 ? String(text.prefix(100)) + "..." : text
+            thumbnailData = nil
+        case "image":
+            guard let imagePath = item.imagePath else {
+                throw InboundSyncError.missingImagePath
+            }
+            let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imagePath)
+            rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            preview = "Received Image"
+            thumbnailData = ContentProcessor.generateThumbnail(from: rawData)
+        default:
+            throw InboundSyncError.unsupportedKind(item.kind)
+        }
+
+        let localItem = LocalClipboardItem(
+            id: item.id,
+            kind: item.kind,
+            preview: preview,
+            sourceDevice: item.deviceId.uuidString,
+            timestamp: item.createdAt,
+            isFromThisDevice: item.deviceId == DeviceIdentityStore.shared.deviceId,
+            syncState: "synced",
+            contentHash: Self.stableContentHash(rawData),
+            isBookmarked: false,
+            rawData: rawData,
+            thumbnailData: thumbnailData,
+            mimeType: item.mimeType
+        )
+
+        guard onLocalItemCopied?(localItem) != nil else {
+            throw InboundSyncError.localPersistenceFailed
+        }
+        lastSyncedItem = item
+        syncStatus = .idle
     }
     
     public func copyLocalToClipboard(_ item: LocalClipboardItem) {
@@ -545,11 +556,6 @@ public final class SyncEngine: ObservableObject {
                 // UUID dedup in onLocalItemCopied prevents duplicates
                 _ = self.onLocalItemCopied?(localItem)
                 restoredCount += 1
-            }
-            
-            // Update catch-up cursor
-            if let newestItem = allRecords.first {
-                saveCursor(for: newestItem)
             }
             
             AppLogger.shared.info("Cloud restore: restored \(restoredCount) items", category: .sync)
@@ -671,11 +677,37 @@ public final class SyncEngine: ObservableObject {
     }
 
     private func saveCursor(for item: ClipboardItemRecord) {
+        if let current = SyncCursorStore.shared.load(channelId: item.channelId),
+           !CatchUpManager.isNewer(timestamp: item.createdAt, id: item.id, than: current) {
+            return
+        }
         Preferences.shared.lastSeenItemId = item.id.uuidString
-        SyncCursorStore.shared.save(SyncCursor(createdAt: item.createdAt, id: item.id))
+        SyncCursorStore.shared.save(
+            SyncCursor(channelId: item.channelId, createdAt: item.createdAt, id: item.id)
+        )
     }
 
     private static func stableContentHash(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private enum InboundSyncError: LocalizedError {
+    case invalidTextPayload
+    case missingImagePath
+    case unsupportedKind(String)
+    case localPersistenceFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidTextPayload:
+            return "The incoming text payload is missing or invalid."
+        case .missingImagePath:
+            return "The incoming image has no storage path."
+        case .unsupportedKind(let kind):
+            return "Unsupported incoming clipboard kind: \(kind)."
+        case .localPersistenceFailed:
+            return "The incoming clipboard item could not be saved locally."
+        }
     }
 }

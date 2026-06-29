@@ -112,16 +112,39 @@ public final class ClipboardRepository {
             let p_device_id: UUID?
         }
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let response = try await getClient().rpc(
             "get_clipboard_items_paginated",
             params: Params(
                 p_channel_id: channelId,
                 p_limit: limit,
-                p_before_timestamp: beforeTimestamp.map(formatter.string),
+                p_before_timestamp: beforeTimestamp.map(ServerDate.encode),
                 p_before_id: beforeId,
                 p_device_id: deviceId
+            )
+        ).execute()
+        return try JSONDecoder().decode([ClipboardItemRecord].self, from: response.data)
+    }
+
+    public func fetchCloudItemsAfter(
+        channelId: String,
+        limit: Int = 50,
+        afterTimestamp: Date? = nil,
+        afterId: UUID? = nil
+    ) async throws -> [ClipboardItemRecord] {
+        struct Params: Encodable {
+            let p_channel_id: String
+            let p_limit: Int
+            let p_after_timestamp: String?
+            let p_after_id: UUID?
+        }
+
+        let response = try await getClient().rpc(
+            "get_clipboard_items_after",
+            params: Params(
+                p_channel_id: channelId,
+                p_limit: limit,
+                p_after_timestamp: afterTimestamp.map(ServerDate.encode),
+                p_after_id: afterId
             )
         ).execute()
         return try JSONDecoder().decode([ClipboardItemRecord].self, from: response.data)
@@ -185,7 +208,7 @@ public struct ClipboardDeviceRecord: Decodable {
     }
 }
 
-public struct ClipboardItemRecord: Decodable {
+public struct ClipboardItemRecord: Codable {
     public let id: UUID
     public let channelId: String
     public let deviceId: UUID
@@ -249,7 +272,19 @@ public struct ClipboardItemRecord: Decodable {
     }
 }
 
-private enum ServerDate {
+enum ServerDate {
+    static func encode(_ date: Date) -> String {
+        let totalMicroseconds = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        let seconds = totalMicroseconds / 1_000_000
+        let microseconds = abs(totalMicroseconds % 1_000_000)
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .iso8601)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return "\(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))).\(String(format: "%06lld", microseconds))Z"
+    }
+
     static func decode<Key: CodingKey>(
         from container: KeyedDecodingContainer<Key>,
         forKey key: Key

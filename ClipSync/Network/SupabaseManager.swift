@@ -66,6 +66,21 @@ public final class SupabaseManager {
                     p_device_id: nil
                 )
             ).execute()
+            struct CatchUpPingParams: Encodable {
+                let p_channel_id: String
+                let p_limit: Int
+                let p_after_timestamp: String?
+                let p_after_id: UUID?
+            }
+            _ = try await client.rpc(
+                "get_clipboard_items_after",
+                params: CatchUpPingParams(
+                    p_channel_id: testChannelId,
+                    p_limit: 1,
+                    p_after_timestamp: nil,
+                    p_after_id: nil
+                )
+            ).execute()
             struct DeviceParams: Encodable { let p_channel_id: String }
             _ = try await client.rpc(
                 "get_clipboard_devices",

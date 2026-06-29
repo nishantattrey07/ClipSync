@@ -7,6 +7,7 @@ drop function if exists public.register_clipboard_device(text, uuid, text, small
 drop function if exists public.get_clipboard_devices(text);
 drop function if exists public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text);
 drop function if exists public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid);
+drop function if exists public.get_clipboard_items_after(text, integer, timestamptz, uuid);
 
 drop table if exists public.clipboard_device_credentials cascade;
 drop table if exists public.clipboard_items cascade;
@@ -269,6 +270,43 @@ begin
 end;
 $$;
 
+create or replace function public.get_clipboard_items_after(
+    p_channel_id text,
+    p_limit integer default 50,
+    p_after_timestamp timestamptz default null,
+    p_after_id uuid default null
+)
+returns setof public.clipboard_items
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+    if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
+        raise exception 'Invalid channel identifier' using errcode = '22023';
+    end if;
+    if (p_after_timestamp is null) <> (p_after_id is null) then
+        raise exception 'Catch-up cursor requires both timestamp and ID' using errcode = '22023';
+    end if;
+
+    return query
+        select items.*
+          from public.clipboard_items as items
+         where items.channel_id = p_channel_id
+           and (
+               p_after_timestamp is null
+               or items.created_at > p_after_timestamp
+               or (
+                   items.created_at = p_after_timestamp
+                   and items.id > p_after_id
+               )
+           )
+         order by items.created_at asc, items.id asc
+         limit greatest(1, least(coalesce(p_limit, 50), 100));
+end;
+$$;
+
 revoke execute on function public.register_clipboard_device(text, uuid, text, smallint, text)
     from public;
 revoke execute on function public.get_clipboard_devices(text)
@@ -276,6 +314,8 @@ revoke execute on function public.get_clipboard_devices(text)
 revoke execute on function public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text)
     from public;
 revoke execute on function public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid)
+    from public;
+revoke execute on function public.get_clipboard_items_after(text, integer, timestamptz, uuid)
     from public;
 
 grant execute on function public.register_clipboard_device(text, uuid, text, smallint, text)
@@ -285,6 +325,8 @@ grant execute on function public.get_clipboard_devices(text)
 grant execute on function public.insert_clipboard_item(uuid, text, uuid, text, text, smallint, text, text, text, text)
     to anon, authenticated;
 grant execute on function public.get_clipboard_items_paginated(text, integer, timestamptz, uuid, uuid)
+    to anon, authenticated;
+grant execute on function public.get_clipboard_items_after(text, integer, timestamptz, uuid)
     to anon, authenticated;
 
 alter publication supabase_realtime add table public.clipboard_devices;

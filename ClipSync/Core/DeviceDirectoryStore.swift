@@ -49,7 +49,7 @@ public final class DeviceDirectoryStore: ObservableObject {
         guard let keys, let channelId else { throw DeviceDirectoryError.notConfigured }
         let profile = DeviceProfile.current(ownerName: ownerName)
         let ciphertext = try profile.encrypted(using: keys)
-        let identity = DeviceIdentityStore.shared.identity
+        let identity = try DeviceIdentityStore.shared.requireIdentity()
 
         let record = try await repository.registerDevice(
             channelId: channelId,
@@ -104,7 +104,7 @@ public final class DeviceDirectoryStore: ObservableObject {
 
     static func resolveDisplayName(
         deviceId: UUID,
-        currentDeviceId: UUID,
+        currentDeviceId: UUID?,
         alias: String?,
         profile: DeviceProfile?
     ) -> String {

@@ -11,6 +11,7 @@ public struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var syncEngine: SyncEngine
     @ObservedObject private var directory = DeviceDirectoryStore.shared
+    @ObservedObject private var identityStore = DeviceIdentityStore.shared
     @State private var showClearConfirmation = false
     @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
     @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
@@ -21,15 +22,18 @@ public struct SettingsView: View {
     @State private var ownerName = Preferences.shared.deviceName
     @State private var isSavingOwnerName = false
     @State private var ownerNameResult: String?
+    @State private var showNewIdentityConfirmation = false
+    @State private var identityRecoveryResult: String?
 
     public init(syncEngine: SyncEngine) {
         self.syncEngine = syncEngine
     }
     
     public var body: some View {
-        let url = KeychainHelper.shared.supabaseURL ?? "Not configured"
-        let pubKey = KeychainHelper.shared.publishableKey != nil ? "••••••••••••••••" : "Not configured"
-        let secKey = KeychainHelper.shared.clipboardSecret != nil ? "••••••••••••••••" : "Not configured"
+        let credentials = try? KeychainHelper.shared.readCredentials()
+        let url = credentials?.supabaseURL ?? "Not configured"
+        let pubKey = credentials?.publishableKey != nil ? "••••••••••••••••" : "Not configured"
+        let secKey = credentials?.clipboardSecret != nil ? "••••••••••••••••" : "Not configured"
         
         ScrollView {
             VStack(spacing: 16) {
@@ -44,6 +48,49 @@ public struct SettingsView: View {
                 
                 // Connection Status Card
                 connectionStatusCard
+
+                if let identityError = identityStore.errorMessage {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Device Identity Recovery")
+                            .font(.headline)
+                        Text(identityError)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                        Text("Local clipboard capture and history remain available while cloud operations are paused.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Button("Retry Keychain Access") {
+                            do {
+                                try appState.retryDeviceIdentityAccess()
+                                identityRecoveryResult = nil
+                            } catch {
+                                identityRecoveryResult = error.localizedDescription
+                            }
+                        }
+
+                        if identityStore.recoveryAction == .replaceCorruptIdentity {
+                            Text("The existing Keychain bytes are preserved. If retrying does not help, creating a replacement makes this Mac a new cloud device and may require reconnecting to Supabase.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Button("Create New Device Identity", role: .destructive) {
+                                showNewIdentityConfirmation = true
+                            }
+                        } else {
+                            Text("Unlock the login Keychain or allow ClipSync access in the macOS prompt, then retry. A new identity cannot be stored safely until Keychain access works.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        if let identityRecoveryResult {
+                            Text(identityRecoveryResult)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        }
+                    }
+                    .padding()
+                    .background(Color.red.opacity(0.08))
+                    .cornerRadius(8)
+                }
                 
                 // Account Details Card
                 VStack(alignment: .leading, spacing: 8) {
@@ -81,6 +128,12 @@ public struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundColor(.primary)
                     }
+
+                    if let warning = appState.channelSecretWarning {
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
                 }
                 .padding()
                 .background(Color.secondary.opacity(0.08))
@@ -107,7 +160,7 @@ public struct SettingsView: View {
                             )
                         }
 
-                        Text(DeviceIdentityStore.shared.deviceId.uuidString)
+                        Text(identityStore.deviceId?.uuidString ?? "Identity unavailable")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.secondary)
                             .textSelection(.enabled)
@@ -293,7 +346,11 @@ public struct SettingsView: View {
                 
                 // Disconnect Button
                 Button(role: .destructive) {
-                    appState.reset()
+                    do {
+                        try appState.reset()
+                    } catch {
+                        identityRecoveryResult = error.localizedDescription
+                    }
                 } label: {
                     Text("Disconnect from Server")
                         .frame(maxWidth: .infinity)
@@ -303,6 +360,23 @@ public struct SettingsView: View {
                 .controlSize(.large)
             }
             .padding()
+        }
+        .confirmationDialog(
+            "Create a completely new device identity?",
+            isPresented: $showNewIdentityConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Create New Identity", role: .destructive) {
+                do {
+                    try appState.createNewDeviceIdentityAfterFailure()
+                    identityRecoveryResult = nil
+                } catch {
+                    identityRecoveryResult = error.localizedDescription
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("ClipSync will preserve the unreadable Keychain value for recovery, generate a new UUID and secret, and register this Mac as a new device.")
         }
         .alert("Clear Unbookmarked Clipboard History?", isPresented: $showClearConfirmation) {
             Button("Cancel", role: .cancel) {}

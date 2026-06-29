@@ -177,13 +177,14 @@ create or replace function public.insert_clipboard_item(
     p_thumbnail_ciphertext text default null,
     p_mime_type text default null
 )
-returns void
+returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
     v_authorized boolean;
+    v_existing public.clipboard_items%rowtype;
 begin
     if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
         raise exception 'Invalid channel identifier' using errcode = '22023';
@@ -229,7 +230,30 @@ begin
         p_image_path,
         p_thumbnail_ciphertext,
         p_mime_type
-    );
+    ) on conflict (id) do nothing;
+
+    if found then
+        return jsonb_build_object('status', 'inserted');
+    end if;
+
+    select items.*
+      into v_existing
+      from public.clipboard_items as items
+     where items.id = p_id;
+
+    if v_existing.channel_id = p_channel_id
+       and v_existing.device_id = p_device_id
+       and v_existing.kind = p_kind
+       and v_existing.payload_version = p_payload_version
+       and v_existing.ciphertext is not distinct from p_ciphertext
+       and v_existing.image_path is not distinct from p_image_path
+       and v_existing.thumbnail_ciphertext is not distinct from p_thumbnail_ciphertext
+       and v_existing.mime_type is not distinct from p_mime_type then
+        return jsonb_build_object('status', 'already_present');
+    end if;
+
+    raise exception 'Clipboard item UUID collision with different immutable data'
+        using errcode = '23505';
 end;
 $$;
 

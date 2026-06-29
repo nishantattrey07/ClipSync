@@ -4,13 +4,14 @@ import Security
 enum ChannelSecretAssessment: Equatable {
     case empty
     case tooShort(minimum: Int)
+    case weak(String)
     case generated
     case custom
 
     var isAccepted: Bool {
         switch self {
         case .generated, .custom: true
-        case .empty, .tooShort: false
+        case .empty, .tooShort, .weak: false
         }
     }
 
@@ -20,6 +21,8 @@ enum ChannelSecretAssessment: Equatable {
             "Generate a secret or enter the secret from your other device."
         case .tooShort(let minimum):
             "Custom secrets must contain at least \(minimum) characters."
+        case .weak(let reason):
+            reason
         case .generated:
             "Strong 256-bit generated secret. Keep it private and available to your other devices."
         case .custom:
@@ -51,6 +54,24 @@ enum ChannelSecretPolicy {
         if isGeneratedSecret(secret) { return .generated }
         guard secret.count >= customMinimumLength else {
             return .tooShort(minimum: customMinimumLength)
+        }
+        guard secret == secret.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return .weak("Remove leading or trailing whitespace from the custom secret.")
+        }
+        let normalized = secret.lowercased()
+        let words = normalized.split(whereSeparator: { $0.isWhitespace })
+        let uniqueCharacters = Set(normalized.filter { !$0.isWhitespace }).count
+        let blockedValues = [
+            "passwordpasswordpassword",
+            "clipsyncclipsyncclipsync",
+            "12345678901234567890",
+            "abcdefghijklmnopqrst"
+        ]
+        guard !blockedValues.contains(normalized),
+              uniqueCharacters >= 8 || words.count >= 4 else {
+            return .weak(
+                "This custom secret is too predictable. Use at least four unrelated words or generate a random secret."
+            )
         }
         return .custom
     }

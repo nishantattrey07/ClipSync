@@ -1,6 +1,21 @@
 import Foundation
 import Combine
 
+public enum SharedItemFailure: Equatable {
+    case retryable(message: String, nextRetryAt: Date?)
+    case corrupt(message: String)
+    case incompatible(message: String)
+    case acknowledged(message: String)
+
+    public var message: String {
+        switch self {
+        case .retryable(let message, _), .corrupt(let message),
+             .incompatible(let message), .acknowledged(let message):
+            return message
+        }
+    }
+}
+
 public struct SharedClipboardItem: Identifiable, Equatable {
     public let id: UUID
     public let kind: String
@@ -12,6 +27,7 @@ public struct SharedClipboardItem: Identifiable, Equatable {
     public var preview: String
     public var rawData: Data?
     public var thumbnailData: Data?
+    public var failure: SharedItemFailure? = nil
 
     public var hasFullContent: Bool {
         kind == "text" ? rawData != nil : rawData != nil
@@ -96,6 +112,16 @@ public final class SharedItemsStore: ObservableObject {
         items.first { $0.id == id }
     }
 
+    public func setInboundFailure(id: UUID, failure: SharedItemFailure) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].failure = failure
+    }
+
+    public func clearInboundFailure(id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].failure = nil
+    }
+
     public func ensureFullContent(id: UUID) async throws -> SharedClipboardItem {
         guard let keys else { throw SharedItemsError.notConfigured }
         guard var item = item(id: id) else { throw SharedItemsError.itemMissing }
@@ -171,6 +197,9 @@ public final class SharedItemsStore: ObservableObject {
             }
             if replacement.thumbnailData == nil {
                 replacement.thumbnailData = items[index].thumbnailData
+            }
+            if replacement.failure == nil {
+                replacement.failure = items[index].failure
             }
             items[index] = replacement
         } else {

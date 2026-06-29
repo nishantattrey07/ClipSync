@@ -29,6 +29,7 @@ public final class SyncEngine: ObservableObject {
     
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     private var debounceTask: Task<Void, Never>?
+    private var inboundRetryTask: Task<Void, Never>?
     private var isDrainingRealtimeJournal = false
     
     /// Retry configuration for failed uploads
@@ -104,6 +105,8 @@ public final class SyncEngine: ObservableObject {
             task.cancel()
         }
         uploadTasks.removeAll()
+        inboundRetryTask?.cancel()
+        inboundRetryTask = nil
         
         Task {
             await realtimeManager.unsubscribe()
@@ -149,9 +152,33 @@ public final class SyncEngine: ObservableObject {
             try inboundJournal.enqueue(page)
 
             for item in page {
+                if let existingFailure = inboundJournal.entry(id: item.id) {
+                    if existingFailure.failureKind == .retryable,
+                       let nextRetryAt = existingFailure.nextRetryAt,
+                       nextRetryAt > Date() {
+                        publishFailure(existingFailure)
+                        scheduleInboundRetry(channelId: channelId, derivedKeys: derivedKeys)
+                        throw InboundSyncError.retryScheduled(nextRetryAt)
+                    }
+                    if existingFailure.failureKind == .corrupt
+                        || existingFailure.failureKind == .incompatible {
+                        publishFailure(existingFailure)
+                        if existingFailure.acknowledgedAt != nil {
+                            saveCursor(for: item)
+                            cursor = SyncCursor(
+                                channelId: item.channelId,
+                                createdAt: item.createdAt,
+                                id: item.id
+                            )
+                            continue
+                        }
+                        throw InboundSyncError.permanentFailureRequiresAcknowledgement
+                    }
+                }
                 do {
                     try await persistIncomingItem(item, derivedKeys: derivedKeys)
                     try inboundJournal.remove(id: item.id)
+                    sharedStore.clearInboundFailure(id: item.id)
                     saveCursor(for: item)
                     cursor = SyncCursor(
                         channelId: item.channelId,
@@ -160,7 +187,7 @@ public final class SyncEngine: ObservableObject {
                     )
                     processedCount += 1
                 } catch {
-                    try? inboundJournal.markFailed(id: item.id, error: error)
+                    recordInboundFailure(item: item, error: error)
                     throw error
                 }
             }
@@ -219,7 +246,7 @@ public final class SyncEngine: ObservableObject {
             id: itemId,
             kind: kindStr,
             preview: previewStr,
-            sourceDevice: deviceId.uuidString,
+            sourceDevice: deviceId?.uuidString ?? "This device",
             timestamp: Date(),
             isFromThisDevice: true,
             syncState: "local",
@@ -277,7 +304,42 @@ public final class SyncEngine: ObservableObject {
         
         let channelId = derivedKeys.channelId
         let encryptionKey = derivedKeys.encryptionKey
-        let identity = DeviceIdentityStore.shared.identity
+        let identity: DeviceIdentity
+        do {
+            identity = try DeviceIdentityStore.shared.requireIdentity()
+        } catch {
+            item.syncState = "failed"
+            item.syncError = error.localizedDescription
+            saveContext(context, message: "Failed to record unavailable device identity")
+            syncStatus = .error(error.localizedDescription)
+            return
+        }
+
+        let preparedCiphertext: String?
+        let preparedImageData: Data?
+        let preparedThumbnailCiphertext: String?
+        do {
+            if snapshot.kind == "text" {
+                preparedCiphertext = try Encryption.encrypt(
+                    snapshot.rawData,
+                    using: encryptionKey
+                ).base64EncodedString()
+                preparedImageData = nil
+                preparedThumbnailCiphertext = nil
+            } else {
+                preparedCiphertext = nil
+                preparedImageData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
+                preparedThumbnailCiphertext = try snapshot.thumbnailData.map {
+                    try Encryption.encrypt($0, using: encryptionKey).base64EncodedString()
+                }
+            }
+        } catch {
+            item.syncState = "failed"
+            item.syncError = error.localizedDescription
+            saveContext(context, message: "Failed to prepare encrypted upload")
+            syncStatus = .error(error.localizedDescription)
+            return
+        }
         
         let task = Task {
             var lastError: Error?
@@ -287,29 +349,28 @@ public final class SyncEngine: ObservableObject {
                 
                 do {
                     if snapshot.kind == "text" {
-                        let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
-                        let ciphertext = encryptedData.base64EncodedString()
-                        
-                        try await ClipboardRepository.shared.insertClipboardItem(
+                        _ = try await ClipboardRepository.shared.insertClipboardItem(
                             id: snapshot.id,
                             channelId: channelId,
                             deviceId: identity.deviceId,
                             deviceSecret: identity.secret,
                             kind: "text",
                             payloadVersion: 1,
-                            ciphertext: ciphertext,
+                            ciphertext: preparedCiphertext,
                             imagePath: nil,
                             thumbnailCiphertext: nil,
                             mimeType: nil
                         )
                     } else if snapshot.kind == "image" {
-                        let encryptedData = try Encryption.encrypt(snapshot.rawData, using: encryptionKey)
-                        let storagePath = try await ClipboardRepository.shared.uploadImage(id: snapshot.id, data: encryptedData)
-                        let encryptedThumbnail = try snapshot.thumbnailData.map {
-                            try Encryption.encrypt($0, using: encryptionKey).base64EncodedString()
+                        guard let preparedImageData else {
+                            throw ClipboardRepositoryError.invalidUploadPayload
                         }
-                        
-                        try await ClipboardRepository.shared.insertClipboardItem(
+                        let storagePath = try await ClipboardRepository.shared.uploadImage(
+                            id: snapshot.id,
+                            data: preparedImageData
+                        )
+
+                        _ = try await ClipboardRepository.shared.insertClipboardItem(
                             id: snapshot.id,
                             channelId: channelId,
                             deviceId: identity.deviceId,
@@ -318,7 +379,7 @@ public final class SyncEngine: ObservableObject {
                             payloadVersion: 1,
                             ciphertext: nil,
                             imagePath: storagePath,
-                            thumbnailCiphertext: encryptedThumbnail,
+                            thumbnailCiphertext: preparedThumbnailCiphertext,
                             mimeType: snapshot.mimeType
                         )
                     }
@@ -384,17 +445,20 @@ public final class SyncEngine: ObservableObject {
         defer { isDrainingRealtimeJournal = false }
 
         var attemptedIds = Set<UUID>()
-        while let entry = inboundJournal.pending(channelId: channelId)
+        publishJournalFailures(channelId: channelId)
+        while let entry = inboundJournal.retryCandidates(channelId: channelId)
             .first(where: { !attemptedIds.contains($0.record.id) }) {
             attemptedIds.insert(entry.record.id)
             do {
                 try await persistIncomingItem(entry.record, derivedKeys: derivedKeys)
                 try inboundJournal.remove(id: entry.record.id)
+                sharedStore.clearInboundFailure(id: entry.record.id)
             } catch {
-                try? inboundJournal.markFailed(id: entry.record.id, error: error)
+                recordInboundFailure(item: entry.record, error: error)
                 syncStatus = .error(error.localizedDescription)
             }
         }
+        scheduleInboundRetry(channelId: channelId, derivedKeys: derivedKeys)
     }
 
     private func persistIncomingItem(
@@ -402,6 +466,10 @@ public final class SyncEngine: ObservableObject {
         derivedKeys: DerivedKeys
     ) async throws {
         syncStatus = .receiving
+
+        guard item.payloadVersion == 1 else {
+            throw InboundSyncError.unsupportedPayloadVersion(item.payloadVersion)
+        }
 
         let rawData: Data
         let preview: String
@@ -413,7 +481,11 @@ public final class SyncEngine: ObservableObject {
                   let encryptedData = Data(base64Encoded: ciphertext) else {
                 throw InboundSyncError.invalidTextPayload
             }
-            rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            do {
+                rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            } catch {
+                throw InboundSyncError.corruptPayload
+            }
             guard let text = String(data: rawData, encoding: .utf8) else {
                 throw InboundSyncError.invalidTextPayload
             }
@@ -424,7 +496,11 @@ public final class SyncEngine: ObservableObject {
                 throw InboundSyncError.missingImagePath
             }
             let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imagePath)
-            rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            do {
+                rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
+            } catch {
+                throw InboundSyncError.corruptPayload
+            }
             preview = "Received Image"
             thumbnailData = ContentProcessor.generateThumbnail(from: rawData)
         default:
@@ -451,6 +527,123 @@ public final class SyncEngine: ObservableObject {
         }
         lastSyncedItem = item
         syncStatus = .idle
+    }
+
+    public func retryInboundItem(id: UUID) {
+        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        do {
+            try inboundJournal.retryNow(id: id)
+            Task {
+                await drainRealtimeJournal(
+                    channelId: derivedKeys.channelId,
+                    derivedKeys: derivedKeys
+                )
+                do {
+                    try await catchUpAndStoreMissedItems(
+                        channelId: derivedKeys.channelId,
+                        derivedKeys: derivedKeys
+                    )
+                } catch {
+                    syncStatus = .error(error.localizedDescription)
+                }
+            }
+        } catch {
+            syncStatus = .error(error.localizedDescription)
+        }
+    }
+
+    public func acknowledgeInboundFailure(id: UUID) {
+        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        do {
+            try inboundJournal.acknowledgePermanentFailure(id: id)
+            Task {
+                do {
+                    try await catchUpAndStoreMissedItems(
+                        channelId: derivedKeys.channelId,
+                        derivedKeys: derivedKeys
+                    )
+                } catch {
+                    syncStatus = .error(error.localizedDescription)
+                }
+            }
+        } catch {
+            syncStatus = .error(error.localizedDescription)
+        }
+    }
+
+    private func recordInboundFailure(item: ClipboardItemRecord, error: Error) {
+        let kind = (error as? InboundSyncError)?.failureKind ?? .retryable
+        do {
+            try inboundJournal.markFailed(id: item.id, error: error, kind: kind)
+            if let entry = inboundJournal.entry(id: item.id) {
+                publishFailure(entry)
+            }
+            if let derivedKeys = AppState.shared.derivedKeys {
+                scheduleInboundRetry(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
+            }
+        } catch let journalError {
+            AppLogger.shared.error(
+                "Failed to persist inbound failure state",
+                category: .database,
+                error: journalError
+            )
+        }
+    }
+
+    private func publishJournalFailures(channelId: String) {
+        for entry in inboundJournal.pending(channelId: channelId) where entry.failureKind != nil {
+            publishFailure(entry)
+        }
+    }
+
+    private func publishFailure(_ entry: InboundItemJournal.Entry) {
+        guard let kind = entry.failureKind else { return }
+        if sharedStore.item(id: entry.record.id) == nil {
+            sharedStore.applyRealtime(entry.record)
+        }
+        let message = entry.lastError ?? "Incoming clipboard item could not be processed."
+        let failure: SharedItemFailure
+        if entry.acknowledgedAt != nil {
+            sharedStore.setInboundFailure(
+                id: entry.record.id,
+                failure: .acknowledged(message: "Unreadable cloud item acknowledged and skipped.")
+            )
+            return
+        }
+        switch kind {
+        case .retryable:
+            failure = .retryable(message: message, nextRetryAt: entry.nextRetryAt)
+        case .corrupt:
+            failure = .corrupt(message: message)
+        case .incompatible:
+            failure = .incompatible(message: message)
+        }
+        sharedStore.setInboundFailure(id: entry.record.id, failure: failure)
+    }
+
+    private func scheduleInboundRetry(channelId: String, derivedKeys: DerivedKeys) {
+        inboundRetryTask?.cancel()
+        guard let nextRetry = inboundJournal.pending(channelId: channelId)
+            .filter({ $0.failureKind == .retryable })
+            .compactMap(\.nextRetryAt)
+            .min() else {
+            inboundRetryTask = nil
+            return
+        }
+        let delay = max(0, nextRetry.timeIntervalSinceNow)
+        inboundRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
+            do {
+                try await self?.catchUpAndStoreMissedItems(
+                    channelId: channelId,
+                    derivedKeys: derivedKeys
+                )
+            } catch {
+                self?.syncStatus = .error(error.localizedDescription)
+            }
+        }
     }
     
     public func copyLocalToClipboard(_ item: LocalClipboardItem) {
@@ -516,46 +709,17 @@ public final class SyncEngine: ObservableObject {
             }
             
             var restoredCount = 0
-            
+            try inboundJournal.enqueue(allRecords)
+
             for record in allRecords {
-                var preview = record.kind == "text" ? "Restored Text" : "Restored Image"
-                var rawData: Data? = nil
-                var rawText: String? = nil
-                var thumbnailData: Data? = nil
-                
-                if record.kind == "text", let ciphertext = record.ciphertext,
-                   let encryptedData = Data(base64Encoded: ciphertext),
-                   let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey),
-                   let decryptedText = String(data: decryptedData, encoding: .utf8) {
-                    preview = decryptedText.count > 100 ? String(decryptedText.prefix(100)) + "..." : decryptedText
-                    rawText = decryptedText
-                } else if record.kind == "image", let imagePath = record.imagePath {
-                    if let encryptedData = try? await ClipboardRepository.shared.downloadImage(path: imagePath),
-                       let decryptedData = try? Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey) {
-                        rawData = decryptedData
-                        thumbnailData = ContentProcessor.generateThumbnail(from: decryptedData)
-                    }
+                do {
+                    try await persistIncomingItem(record, derivedKeys: derivedKeys)
+                    try inboundJournal.remove(id: record.id)
+                    sharedStore.clearInboundFailure(id: record.id)
+                    restoredCount += 1
+                } catch {
+                    recordInboundFailure(item: record, error: error)
                 }
-                
-                let localItem = LocalClipboardItem(
-                    id: record.id,
-                    kind: record.kind,
-                    preview: preview,
-                    sourceDevice: record.deviceId.uuidString,
-                    timestamp: record.createdAt,
-                    isFromThisDevice: record.deviceId == DeviceIdentityStore.shared.deviceId,
-                    syncState: "synced",
-                    contentHash: (record.kind == "text" ? rawText?.data(using: .utf8) : rawData)
-                        .flatMap(Self.stableContentHash),
-                    isBookmarked: false,
-                    rawData: record.kind == "text" ? rawText?.data(using: .utf8) : rawData,
-                    thumbnailData: thumbnailData,
-                    mimeType: record.mimeType
-                )
-                
-                // UUID dedup in onLocalItemCopied prevents duplicates
-                _ = self.onLocalItemCopied?(localItem)
-                restoredCount += 1
             }
             
             AppLogger.shared.info("Cloud restore: restored \(restoredCount) items", category: .sync)
@@ -696,7 +860,22 @@ private enum InboundSyncError: LocalizedError {
     case invalidTextPayload
     case missingImagePath
     case unsupportedKind(String)
+    case unsupportedPayloadVersion(Int16)
+    case corruptPayload
     case localPersistenceFailed
+    case permanentFailureRequiresAcknowledgement
+    case retryScheduled(Date)
+
+    var failureKind: InboundItemJournal.FailureKind {
+        switch self {
+        case .unsupportedKind, .unsupportedPayloadVersion:
+            return .incompatible
+        case .invalidTextPayload, .missingImagePath, .corruptPayload:
+            return .corrupt
+        case .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled:
+            return .retryable
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -706,8 +885,16 @@ private enum InboundSyncError: LocalizedError {
             return "The incoming image has no storage path."
         case .unsupportedKind(let kind):
             return "Unsupported incoming clipboard kind: \(kind)."
+        case .unsupportedPayloadVersion(let version):
+            return "Clipboard payload version \(version) requires a newer ClipSync build."
+        case .corruptPayload:
+            return "The encrypted clipboard payload is corrupt or cannot be authenticated."
         case .localPersistenceFailed:
             return "The incoming clipboard item could not be saved locally."
+        case .permanentFailureRequiresAcknowledgement:
+            return "A corrupt or incompatible clipboard item requires acknowledgement before catch-up can continue."
+        case .retryScheduled(let date):
+            return "The incoming clipboard item is scheduled to retry at \(date.formatted())."
         }
     }
 }

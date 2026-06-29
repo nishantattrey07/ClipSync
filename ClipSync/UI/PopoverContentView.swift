@@ -715,6 +715,10 @@ struct CloudRowView: View {
                     .lineLimit(2)
                     .foregroundColor(.primary)
 
+                if let failure = item.failure {
+                    sharedFailureView(failure)
+                }
+
                 if let detectedURL {
                     URLPreviewView(url: detectedURL)
                 }
@@ -757,7 +761,7 @@ struct CloudRowView: View {
                                     .foregroundColor(localState.bookmarked ? .yellow : .secondary)
                             }
                         }
-                        .disabled(isBookmarking || localState.bookmarked)
+                        .disabled(isBookmarking || localState.bookmarked || item.failure != nil)
                         .buttonStyle(.plain)
                         .help("Save in Bookmarks")
                     }
@@ -783,7 +787,56 @@ struct CloudRowView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            guard item.failure == nil else { return }
             Task { await syncEngine.copySharedItemToClipboard(id: item.id) }
+        }
+    }
+
+    private func failureIcon(_ failure: SharedItemFailure) -> String {
+        switch failure {
+        case .retryable: return "arrow.clockwise.circle"
+        case .corrupt: return "exclamationmark.triangle"
+        case .incompatible: return "arrow.up.circle"
+        case .acknowledged: return "checkmark.circle"
+        }
+    }
+
+    @ViewBuilder
+    private func sharedFailureView(_ failure: SharedItemFailure) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: failureIcon(failure))
+                .foregroundColor(failureColor(failure))
+            Text(failure.message)
+                .font(.system(size: 9))
+                .foregroundColor(failureColor(failure))
+                .lineLimit(2)
+            Spacer()
+            switch failure {
+            case .retryable:
+                Button("Retry") {
+                    syncEngine.retryInboundItem(id: item.id)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
+            case .corrupt, .incompatible:
+                Button("Acknowledge") {
+                    syncEngine.acknowledgeInboundFailure(id: item.id)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
+                .help("Skip this unreadable cloud item and continue catch-up")
+            case .acknowledged:
+                EmptyView()
+            }
+        }
+        .onTapGesture {}
+    }
+
+    private func failureColor(_ failure: SharedItemFailure) -> Color {
+        switch failure {
+        case .retryable: return .orange
+        case .corrupt, .incompatible: return .red
+        case .acknowledged: return .secondary
         }
     }
 }

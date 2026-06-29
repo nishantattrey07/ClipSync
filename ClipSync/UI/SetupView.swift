@@ -167,7 +167,7 @@ public struct SetupView: View {
         case .generated: .green
         case .custom: .orange
         case .empty: .secondary
-        case .tooShort: .red
+        case .tooShort, .weak: .red
         }
     }
 }

@@ -14,6 +14,7 @@ public final class AppState: ObservableObject {
     private var configurationTask: Task<Void, Never>?
     @Published public var derivedKeys: DerivedKeys?
     @Published public var isConnected = false
+    @Published public var channelSecretWarning: String?
 
     public static let shared = AppState()
     
@@ -24,9 +25,27 @@ public final class AppState: ObservableObject {
     
     public func checkConfiguration() {
         AppLogger.shared.info("checkConfiguration() called", category: .general)
-        if KeychainHelper.shared.supabaseURL != nil,
-           KeychainHelper.shared.publishableKey != nil,
-           let secret = KeychainHelper.shared.clipboardSecret {
+        do {
+            _ = try DeviceIdentityStore.shared.requireIdentity()
+        } catch {
+            self.state = .error(error.localizedDescription)
+            self.isConnected = false
+            return
+        }
+        let credentials: KeychainHelper.AppCredentials
+        do {
+            credentials = try KeychainHelper.shared.readCredentials()
+        } catch {
+            self.state = .error(error.localizedDescription)
+            self.isConnected = false
+            return
+        }
+        if credentials.supabaseURL != nil,
+           credentials.publishableKey != nil,
+           let secret = credentials.clipboardSecret {
+            let assessment = ChannelSecretPolicy.assess(secret)
+            channelSecretWarning = assessment.isAccepted ? nil
+                : "This existing channel uses a weak legacy secret. Rotate it by creating a new channel when practical."
             
             AppLogger.shared.info("Keychain credentials found. Validating...", category: .general)
             self.state = .connecting
@@ -76,9 +95,15 @@ public final class AppState: ObservableObject {
 
     public func configure(url: String, key: String, secret: String, deviceName: String) async throws {
         self.state = .connecting
+        _ = try DeviceIdentityStore.shared.requireIdentity()
+        let assessment = ChannelSecretPolicy.assess(secret)
+        guard assessment.isAccepted else {
+            self.state = .error(assessment.message)
+            throw ChannelSecretPolicyError.rejected(assessment.message)
+        }
         
         // 1. Save to Keychain in a single read/write cycle
-        KeychainHelper.shared.batchUpdate { credentials in
+        try KeychainHelper.shared.batchUpdate { credentials in
             credentials.supabaseURL = url
             credentials.publishableKey = key
             credentials.clipboardSecret = secret
@@ -111,6 +136,7 @@ public final class AppState: ObservableObject {
             
             self.state = .configured
             self.isConnected = true
+            self.channelSecretWarning = nil
             Preferences.shared.isConfigured = true
             
         } catch {
@@ -119,10 +145,10 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func reset() {
+    public func reset() throws {
         configurationTask?.cancel()
         configurationTask = nil
-        KeychainHelper.shared.batchUpdate { credentials in
+        try KeychainHelper.shared.batchUpdate { credentials in
             credentials.supabaseURL = nil
             credentials.publishableKey = nil
             credentials.clipboardSecret = nil
@@ -132,7 +158,28 @@ public final class AppState: ObservableObject {
         Preferences.shared.isConfigured = false
         DeviceDirectoryStore.shared.resetConnection()
         self.derivedKeys = nil
+        self.channelSecretWarning = nil
         self.isConnected = false
         self.state = .unconfigured
+    }
+
+    public func createNewDeviceIdentityAfterFailure() throws {
+        try DeviceIdentityStore.shared.createNewIdentityAfterFailure()
+        checkConfiguration()
+    }
+
+    public func retryDeviceIdentityAccess() throws {
+        try DeviceIdentityStore.shared.retryKeychainAccess()
+        checkConfiguration()
+    }
+}
+
+private enum ChannelSecretPolicyError: LocalizedError {
+    case rejected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .rejected(let message): return message
+        }
     }
 }

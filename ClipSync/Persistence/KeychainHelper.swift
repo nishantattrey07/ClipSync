@@ -1,11 +1,19 @@
 import Foundation
 import Security
 
+enum ClipSyncKeychainPolicy {
+    static let service = "com.nishantattrey.ClipSync.credentials"
+    static let usesDataProtectionKeychain = true
+    static let isThisDeviceOnly = true
+}
+
 public final class KeychainHelper {
     public static let shared = KeychainHelper()
 
+    private static let service = ClipSyncKeychainPolicy.service
     private static let credentialsKey = "appCredentials"
     private static let legacyDeviceIdentityKey = "deviceIdentity.v1"
+    private static let corruptCredentialsArchiveKey = "appCredentials.recovery"
     private var cachedCredentials: AppCredentials?
     
     private init() {}
@@ -14,15 +22,17 @@ public final class KeychainHelper {
         guard let data = value.data(using: .utf8) else {
             throw KeychainError.invalidData
         }
-        
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: key
-        ]
-        
+        try saveData(key: key, data: data)
+    }
+
+    private func saveData(key: String, data: Data) throws {
+        let query = namespacedQuery(key: key)
+
         let update: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: ClipSyncKeychainPolicy.isThisDeviceOnly
+                ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                : kSecAttrAccessibleAfterFirstUnlock
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         if updateStatus == errSecSuccess {
@@ -31,75 +41,108 @@ public final class KeychainHelper {
         guard updateStatus == errSecItemNotFound else {
             throw KeychainError.unhandledError(status: updateStatus)
         }
-        
+
         var addQuery = query
         addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        
+        addQuery[kSecAttrAccessible as String] = ClipSyncKeychainPolicy.isThisDeviceOnly
+            ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            : kSecAttrAccessibleAfterFirstUnlock
+
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw KeychainError.unhandledError(status: status)
         }
     }
+
+    private func namespacedQuery(key: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: key,
+            kSecUseDataProtectionKeychain as String: ClipSyncKeychainPolicy.usesDataProtectionKeychain
+        ]
+    }
     
     private func load(key: String) throws -> String? {
+        guard let data = try loadData(key: key) else { return nil }
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        return value
+    }
+
+    private func loadData(key: String) throws -> Data? {
+        if let namespaced = try copyData(query: namespacedQuery(key: key)) {
+            return namespaced
+        }
+
+        // One-time migration from releases that stored only kSecAttrAccount.
+        guard let legacy = try copyLegacyData(key: key) else { return nil }
+        let legacyData = legacy.data
+        try saveData(key: key, data: legacyData)
+        try delete(query: [kSecValuePersistentRef as String: legacy.persistentReference])
+        return legacyData
+    }
+
+    private func copyLegacyData(key: String) throws -> (data: Data, persistentReference: Data)? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "",
             kSecAttrAccount as String: key,
             kSecReturnData as String: true,
+            kSecReturnPersistentRef as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
-        
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess,
+              let values = result as? [String: Any],
+              let data = values[kSecValueData as String] as? Data,
+              let persistentReference = values[kSecValuePersistentRef as String] as? Data else {
+            throw KeychainError.unhandledError(status: status)
+        }
+        return (data, persistentReference)
+    }
+
+    private func copyData(query baseQuery: [String: Any]) throws -> Data? {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var dataTypeRef: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &dataTypeRef)
-        
         if status == errSecItemNotFound {
             return nil
         }
-        
         guard status == errSecSuccess, let data = dataTypeRef as? Data else {
             throw KeychainError.unhandledError(status: status)
         }
-        
-        return String(data: data, encoding: .utf8)
+        return data
     }
     
     private func delete(key: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: key
-        ]
-        
+        try delete(query: namespacedQuery(key: key))
+    }
+
+    private func delete(query: [String: Any]) throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unhandledError(status: status)
         }
     }
     
-    public struct AppCredentials: Codable {
+    public struct AppCredentials: Codable, Equatable {
         public var supabaseURL: String?
         public var publishableKey: String?
         public var clipboardSecret: String?
         public var cachedDerivedKeys: Data?
+        public var deviceIdentityEnvelope: DeviceIdentityEnvelope?
+        // Decoded only to migrate builds that stored the identity without an envelope.
         public var deviceIdentity: DeviceIdentity?
     }
 
-    private var credentials: AppCredentials {
-        get {
-            do {
-                return try loadCredentials()
-            } catch {
-                AppLogger.shared.error("Error loading appCredentials", category: .general, error: error)
-            }
-            return AppCredentials()
-        }
-        set {
-            do {
-                try saveCredentials(newValue)
-            } catch {
-                AppLogger.shared.error("Error saving appCredentials", category: .general, error: error)
-            }
-        }
+    public func readCredentials() throws -> AppCredentials {
+        try loadCredentials()
     }
 
     private func loadCredentials() throws -> AppCredentials {
@@ -130,17 +173,33 @@ public final class KeychainHelper {
 
     func loadDeviceIdentity() throws -> DeviceIdentity? {
         var credentials = try loadCredentials()
+        if let envelope = credentials.deviceIdentityEnvelope {
+            return try DeviceIdentityStore.identity(from: envelope)
+        }
         if let identity = credentials.deviceIdentity {
-            return identity
+            let validated = try DeviceIdentityStore.validate(identity)
+            credentials.deviceIdentityEnvelope = DeviceIdentityEnvelope(identity: validated)
+            credentials.deviceIdentity = nil
+            try saveCredentials(credentials)
+            return validated
         }
 
-        guard let encoded = try load(key: Self.legacyDeviceIdentityKey),
-              let data = encoded.data(using: .utf8),
-              let identity = try? JSONDecoder().decode(DeviceIdentity.self, from: data) else {
+        guard let encoded = try load(key: Self.legacyDeviceIdentityKey) else {
             return nil
         }
+        guard let data = encoded.data(using: .utf8) else {
+            throw DeviceIdentityError.corruptOrUnsupported
+        }
+        let decoded: DeviceIdentity
+        do {
+            decoded = try JSONDecoder().decode(DeviceIdentity.self, from: data)
+        } catch {
+            throw DeviceIdentityError.corruptOrUnsupported
+        }
+        let identity = try DeviceIdentityStore.validate(decoded)
 
-        credentials.deviceIdentity = identity
+        credentials.deviceIdentityEnvelope = DeviceIdentityEnvelope(identity: identity)
+        credentials.deviceIdentity = nil
         try saveCredentials(credentials)
         do {
             try delete(key: Self.legacyDeviceIdentityKey)
@@ -155,46 +214,37 @@ public final class KeychainHelper {
 
     func saveDeviceIdentity(_ identity: DeviceIdentity) throws {
         var credentials = try loadCredentials()
-        credentials.deviceIdentity = identity
+        credentials.deviceIdentityEnvelope = DeviceIdentityEnvelope(
+            identity: try DeviceIdentityStore.validate(identity)
+        )
+        credentials.deviceIdentity = nil
         try saveCredentials(credentials)
     }
 
-    public var supabaseURL: String? {
-        get { credentials.supabaseURL }
-        set { 
-            var creds = credentials
-            creds.supabaseURL = newValue
-            credentials = creds 
+    func replaceDeviceIdentityAfterCorruption(_ identity: DeviceIdentity) throws {
+        let validated = try DeviceIdentityStore.validate(identity)
+        do {
+            try saveDeviceIdentity(validated)
+        } catch is DecodingError {
+            try replaceCorruptCredentials(with: validated)
+        } catch KeychainError.invalidData {
+            try replaceCorruptCredentials(with: validated)
         }
     }
-    
-    public var publishableKey: String? {
-        get { credentials.publishableKey }
-        set { 
-            var creds = credentials
-            creds.publishableKey = newValue
-            credentials = creds 
+
+    private func replaceCorruptCredentials(with identity: DeviceIdentity) throws {
+        if let rawCredentials = try loadData(key: Self.credentialsKey),
+           try loadData(key: Self.corruptCredentialsArchiveKey) == nil {
+            try saveData(key: Self.corruptCredentialsArchiveKey, data: rawCredentials)
         }
+        cachedCredentials = nil
+        try saveCredentials(
+            AppCredentials(
+                deviceIdentityEnvelope: DeviceIdentityEnvelope(identity: identity)
+            )
+        )
     }
-    
-    public var clipboardSecret: String? {
-        get { credentials.clipboardSecret }
-        set { 
-            var creds = credentials
-            creds.clipboardSecret = newValue
-            credentials = creds 
-        }
-    }
-    
-    public var cachedDerivedKeys: Data? {
-        get { credentials.cachedDerivedKeys }
-        set { 
-            var creds = credentials
-            creds.cachedDerivedKeys = newValue
-            credentials = creds 
-        }
-    }
-    
+
     /// Reads credentials once, applies all mutations in the block, and writes once.
     /// Use this instead of setting multiple properties sequentially to avoid
     /// redundant keychain reads and writes.
@@ -207,14 +257,34 @@ public final class KeychainHelper {
     ///     creds.clipboardSecret = secret
     /// }
     /// ```
-    public func batchUpdate(_ block: (inout AppCredentials) -> Void) {
-        var creds = credentials
-        block(&creds)
-        credentials = creds
+    public func batchUpdate(_ block: (inout AppCredentials) -> Void) throws {
+        let current = try loadCredentials()
+        _ = try Self.commitUpdate(current: current, persist: saveCredentials, block)
+    }
+
+    @discardableResult
+    static func commitUpdate(
+        current: AppCredentials,
+        persist: (AppCredentials) throws -> Void,
+        _ mutate: (inout AppCredentials) -> Void
+    ) throws -> AppCredentials {
+        var candidate = current
+        mutate(&candidate)
+        try persist(candidate)
+        return candidate
     }
 }
 
-public enum KeychainError: Error {
+public enum KeychainError: LocalizedError {
     case invalidData
     case unhandledError(status: OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData:
+            return "The saved ClipSync Keychain data is malformed."
+        case .unhandledError(let status):
+            return "Keychain operation failed with status \(status)."
+        }
+    }
 }

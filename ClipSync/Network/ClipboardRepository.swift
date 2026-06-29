@@ -66,7 +66,7 @@ public final class ClipboardRepository {
         imagePath: String?,
         thumbnailCiphertext: String?,
         mimeType: String?
-    ) async throws {
+    ) async throws -> ClipboardInsertResult {
         struct Params: Encodable {
             let p_id: UUID
             let p_channel_id: String
@@ -80,7 +80,7 @@ public final class ClipboardRepository {
             let p_mime_type: String?
         }
 
-        try await getClient().rpc(
+        let response = try await getClient().rpc(
             "insert_clipboard_item",
             params: Params(
                 p_id: id,
@@ -95,6 +95,11 @@ public final class ClipboardRepository {
                 p_mime_type: mimeType
             )
         ).execute()
+        let result = try JSONDecoder().decode(InsertClipboardResponse.self, from: response.data)
+        guard let status = ClipboardInsertResult(rawValue: result.status) else {
+            throw ClipboardRepositoryError.invalidInsertResult(result.status)
+        }
+        return status
     }
 
     public func fetchCloudItems(
@@ -161,7 +166,13 @@ public final class ClipboardRepository {
                     options: FileOptions(contentType: "application/octet-stream")
                 )
         } catch where Self.isObjectAlreadyExists(error) {
-            AppLogger.shared.info("Encrypted image already uploaded: \(path)", category: .network)
+            let existing = try await getClient().storage
+                .from("clipboard-images")
+                .download(path: path)
+            guard existing == data else {
+                throw ClipboardRepositoryError.storageObjectCollision(path)
+            }
+            AppLogger.shared.info("Verified existing encrypted image: \(path)", category: .network)
         }
         return path
     }
@@ -178,6 +189,15 @@ public final class ClipboardRepository {
             || message.contains("duplicate")
             || message.contains("409")
     }
+}
+
+private struct InsertClipboardResponse: Decodable {
+    let status: String
+}
+
+public enum ClipboardInsertResult: String {
+    case inserted
+    case alreadyPresent = "already_present"
 }
 
 public struct ClipboardDeviceRecord: Decodable {
@@ -309,8 +329,20 @@ enum ServerDate {
 
 public enum ClipboardRepositoryError: LocalizedError {
     case registeredDeviceMissing
+    case invalidInsertResult(String)
+    case storageObjectCollision(String)
+    case invalidUploadPayload
 
     public var errorDescription: String? {
-        "The server accepted the device registration but did not return its profile."
+        switch self {
+        case .registeredDeviceMissing:
+            return "The server accepted the device registration but did not return its profile."
+        case .invalidInsertResult(let status):
+            return "The server returned an unknown clipboard insert result: \(status)."
+        case .storageObjectCollision(let path):
+            return "The existing encrypted image at \(path) does not match this clipboard item."
+        case .invalidUploadPayload:
+            return "The encrypted upload payload could not be prepared."
+        }
     }
 }

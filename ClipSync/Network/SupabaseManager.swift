@@ -14,9 +14,10 @@ public final class SupabaseManager {
     private init() {}
     
     public func initialize() throws {
-        guard let urlString = KeychainHelper.shared.supabaseURL,
+        let credentials = try KeychainHelper.shared.readCredentials()
+        guard let urlString = credentials.supabaseURL,
               let url = URL(string: urlString),
-              let anonKey = KeychainHelper.shared.publishableKey else {
+              let anonKey = credentials.publishableKey else {
             throw SupabaseError.missingCredentials
         }
         let options = SupabaseClientOptions(

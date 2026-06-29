@@ -559,9 +559,11 @@ public final class SyncEngine: ObservableObject {
     public func copySharedItemToClipboard(id: UUID) async {
         do {
             let item = try await sharedStore.ensureFullContent(id: id)
+            var copied = false
             if item.kind == "text", let rawData = item.rawData,
                let string = String(data: rawData, encoding: .utf8) {
                 clipboardMonitor.writeToClipboard(.text(string, rtfData: nil))
+                copied = true
             } else if item.kind == "image", let rawData = item.rawData {
                 clipboardMonitor.writeToClipboard(
                     .image(
@@ -570,8 +572,15 @@ public final class SyncEngine: ObservableObject {
                         thumbnailData: item.thumbnailData
                     )
                 )
+                copied = true
             }
-            NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
+            if copied {
+                activeItemId = id
+                NotificationCenter.default.post(
+                    name: NSNotification.Name("closePopover"),
+                    object: nil
+                )
+            }
         } catch {
             syncStatus = .error(error.localizedDescription)
         }

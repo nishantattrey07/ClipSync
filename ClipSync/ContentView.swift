@@ -28,7 +28,6 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     
     @State private var selectedTab: AppTab = .home
-    @State private var showClearConfirmation = false
     
     var body: some View {
         HStack(spacing: 0) {
@@ -70,21 +69,6 @@ struct ContentView: View {
                 
                 Spacer()
                 
-                // Clear History button
-                Button(action: {
-                    showClearConfirmation = true
-                }) {
-                    HStack {
-                        Image(systemName: "trash")
-                        Text("Clear History")
-                    }
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                
                 // Quit button
                 Button(action: {
                     NSApplication.shared.terminate(nil)
@@ -104,17 +88,6 @@ struct ContentView: View {
             .padding()
             .frame(width: 220)
             .background(Color(nsColor: .windowBackgroundColor).darker(by: 0.05)) // Subtle darker sidebar
-            .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button("Clear All", role: .destructive) {
-                    ClipboardHistoryStore.clearAllNonBookmarked(
-                        context: AppDependencies.shared.modelContainer.mainContext
-                    )
-                }
-            } message: {
-                Text("This will permanently delete all non-bookmarked clipboard items. This cannot be undone.")
-            }
-            
             Divider()
             
             // Main Content Area

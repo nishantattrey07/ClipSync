@@ -224,7 +224,7 @@ public struct SettingsView: View {
                     } label: {
                         HStack {
                             Image(systemName: "trash")
-                            Text("Clear All History")
+                            Text("Clear Unbookmarked History")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -304,9 +304,9 @@ public struct SettingsView: View {
             }
             .padding()
         }
-        .alert("Clear All Clipboard History?", isPresented: $showClearConfirmation) {
+        .alert("Clear Unbookmarked Clipboard History?", isPresented: $showClearConfirmation) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear All", role: .destructive) {
+            Button("Clear", role: .destructive) {
                 if let context = syncEngine.modelContext {
                     ClipboardHistoryStore.clearAllNonBookmarked(context: context)
                 }

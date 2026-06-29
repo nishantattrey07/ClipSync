@@ -131,7 +131,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Settings & Instructions", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
-        let clearItem = NSMenuItem(title: "Clear All History", action: #selector(clearAllHistory), keyEquivalent: "")
+        let clearItem = NSMenuItem(
+            title: "Clear Unbookmarked History",
+            action: #selector(clearAllHistory),
+            keyEquivalent: ""
+        )
         menu.addItem(clearItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit ClipSync", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))

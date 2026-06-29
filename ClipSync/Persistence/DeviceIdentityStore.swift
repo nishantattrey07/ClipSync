@@ -2,8 +2,8 @@ import Foundation
 import Security
 
 protocol DeviceIdentityPersistence {
-    func save(key: String, value: String) throws
-    func load(key: String) throws -> String?
+    func loadDeviceIdentity() throws -> DeviceIdentity?
+    func saveDeviceIdentity(_ identity: DeviceIdentity) throws
 }
 
 extension KeychainHelper: DeviceIdentityPersistence {}
@@ -16,7 +16,6 @@ public struct DeviceIdentity: Codable, Equatable {
 public final class DeviceIdentityStore {
     public static let shared = DeviceIdentityStore()
 
-    private static let keychainKey = "deviceIdentity.v1"
     public let identity: DeviceIdentity
 
     public var deviceId: UUID { identity.deviceId }
@@ -45,19 +44,13 @@ public final class DeviceIdentityStore {
         keychain: DeviceIdentityPersistence,
         legacyDeviceId: String?
     ) throws -> DeviceIdentity {
-        if let encoded = try keychain.load(key: keychainKey),
-           let data = encoded.data(using: .utf8),
-           let stored = try? JSONDecoder().decode(DeviceIdentity.self, from: data) {
+        if let stored = try keychain.loadDeviceIdentity() {
             return stored
         }
 
         let migratedId = legacyDeviceId.flatMap(UUID.init(uuidString:)) ?? UUID()
         let created = DeviceIdentity(deviceId: migratedId, secret: try generateSecret())
-        let data = try JSONEncoder().encode(created)
-        guard let encoded = String(data: data, encoding: .utf8) else {
-            throw KeychainError.invalidData
-        }
-        try keychain.save(key: keychainKey, value: encoded)
+        try keychain.saveDeviceIdentity(created)
         return created
     }
 

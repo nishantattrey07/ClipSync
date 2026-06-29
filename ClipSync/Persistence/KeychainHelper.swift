@@ -3,6 +3,10 @@ import Security
 
 public final class KeychainHelper {
     public static let shared = KeychainHelper()
+
+    private static let credentialsKey = "appCredentials"
+    private static let legacyDeviceIdentityKey = "deviceIdentity.v1"
+    private var cachedCredentials: AppCredentials?
     
     private init() {}
     
@@ -77,27 +81,82 @@ public final class KeychainHelper {
         public var publishableKey: String?
         public var clipboardSecret: String?
         public var cachedDerivedKeys: Data?
+        public var deviceIdentity: DeviceIdentity?
     }
 
     private var credentials: AppCredentials {
         get {
             do {
-                if let jsonString = try load(key: "appCredentials") {
-                    if let data = jsonString.data(using: .utf8) {
-                        return try JSONDecoder().decode(AppCredentials.self, from: data)
-                    }
-                }
+                return try loadCredentials()
             } catch {
                 AppLogger.shared.error("Error loading appCredentials", category: .general, error: error)
             }
             return AppCredentials()
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue),
-               let jsonString = String(data: data, encoding: .utf8) {
-                try? save(key: "appCredentials", value: jsonString)
+            do {
+                try saveCredentials(newValue)
+            } catch {
+                AppLogger.shared.error("Error saving appCredentials", category: .general, error: error)
             }
         }
+    }
+
+    private func loadCredentials() throws -> AppCredentials {
+        if let cachedCredentials {
+            return cachedCredentials
+        }
+        guard let jsonString = try load(key: Self.credentialsKey) else {
+            let empty = AppCredentials()
+            cachedCredentials = empty
+            return empty
+        }
+        guard let data = jsonString.data(using: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        let decoded = try JSONDecoder().decode(AppCredentials.self, from: data)
+        cachedCredentials = decoded
+        return decoded
+    }
+
+    private func saveCredentials(_ credentials: AppCredentials) throws {
+        let data = try JSONEncoder().encode(credentials)
+        guard let jsonString = String(data: data, encoding: .utf8) else {
+            throw KeychainError.invalidData
+        }
+        try save(key: Self.credentialsKey, value: jsonString)
+        cachedCredentials = credentials
+    }
+
+    func loadDeviceIdentity() throws -> DeviceIdentity? {
+        var credentials = try loadCredentials()
+        if let identity = credentials.deviceIdentity {
+            return identity
+        }
+
+        guard let encoded = try load(key: Self.legacyDeviceIdentityKey),
+              let data = encoded.data(using: .utf8),
+              let identity = try? JSONDecoder().decode(DeviceIdentity.self, from: data) else {
+            return nil
+        }
+
+        credentials.deviceIdentity = identity
+        try saveCredentials(credentials)
+        do {
+            try delete(key: Self.legacyDeviceIdentityKey)
+        } catch {
+            AppLogger.shared.warning(
+                "Device identity was consolidated, but its legacy Keychain record could not be removed",
+                category: .general
+            )
+        }
+        return identity
+    }
+
+    func saveDeviceIdentity(_ identity: DeviceIdentity) throws {
+        var credentials = try loadCredentials()
+        credentials.deviceIdentity = identity
+        try saveCredentials(credentials)
     }
 
     public var supabaseURL: String? {

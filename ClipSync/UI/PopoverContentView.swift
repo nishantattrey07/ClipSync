@@ -480,6 +480,15 @@ struct PopoverRowView: View {
         .padding(8)
         .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
         .cornerRadius(8)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    syncEngine.activeItemId == item.id
+                        ? Color.accentColor.opacity(0.75)
+                        : Color(nsColor: .separatorColor).opacity(0.45),
+                    lineWidth: syncEngine.activeItemId == item.id ? 1.5 : 1
+                )
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             syncEngine.copyLocalToClipboard(item)
@@ -564,15 +573,20 @@ struct CloudSharedTabView: View {
                 )
             } else {
                 ForEach(groupedCloudItems) { group in
-                    Text(ClipboardDateFormatting.sectionTitle(group.id))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 4)
-                    ForEach(group.items) { item in
-                        CloudRowView(item: item, syncEngine: syncEngine)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(ClipboardDateFormatting.sectionTitle(group.id))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 4)
+                            .padding(.bottom, 1)
+
+                        ForEach(group.items) { item in
+                            CloudRowView(item: item, syncEngine: syncEngine)
+                        }
                     }
+                    .padding(.bottom, 6)
                 }
                 
                 if store.hasMore && !store.isLoading {
@@ -752,8 +766,21 @@ struct CloudRowView: View {
             }
         }
         .padding(8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .background(
+            syncEngine.activeItemId == item.id
+                ? Color.accentColor.opacity(0.2)
+                : Color(nsColor: .controlBackgroundColor).opacity(0.8)
+        )
         .cornerRadius(8)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    syncEngine.activeItemId == item.id
+                        ? Color.accentColor.opacity(0.75)
+                        : Color(nsColor: .separatorColor).opacity(0.55),
+                    lineWidth: syncEngine.activeItemId == item.id ? 1.5 : 1
+                )
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             Task { await syncEngine.copySharedItemToClipboard(id: item.id) }

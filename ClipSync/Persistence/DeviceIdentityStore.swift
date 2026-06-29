@@ -23,6 +23,14 @@ public final class DeviceIdentityStore {
     public var secret: String { identity.secret }
 
     private init() {
+        if RuntimeEnvironment.isRunningTests {
+            identity = DeviceIdentity(
+                deviceId: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+                secret: String(repeating: "A", count: 43)
+            )
+            return
+        }
+
         do {
             identity = try Self.loadOrCreate(
                 keychain: KeychainHelper.shared,

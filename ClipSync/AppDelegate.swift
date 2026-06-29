@@ -15,6 +15,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var modelContainer: ModelContainer?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hosted unit tests launch the app executable. Keep test fixtures isolated from
+        // the user's real clipboard, Keychain, network, and persistent store.
+        if RuntimeEnvironment.isRunningTests {
+            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            return
+        }
+
         // Create the popover
         let popover = NSPopover()
         popover.contentSize = NSSize(width: 320, height: 500)
@@ -28,19 +35,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.popover?.performClose(nil)
         }
         
-        // Start local monitoring unconditionally
-        AppDependencies.shared.syncEngine.startLocalMonitoring()
+        if AppDependencies.shared.isPersistentStoreAvailable {
+            AppDependencies.shared.syncEngine.startLocalMonitoring()
+        } else if let message = AppDependencies.shared.persistenceErrorMessage {
+            presentPersistenceError(message)
+        }
         
         // Observe AppState to start remote sync once configured
         AppDependencies.shared.appState.$state
             .receive(on: RunLoop.main)
             .sink { [weak self] newState in
                 guard let self else { return }
+                guard AppDependencies.shared.isPersistentStoreAvailable else { return }
                 if newState == .configured {
                     AppDependencies.shared.syncEngine.startRemoteSync()
                     
-                    // Auto-restore: if local DB is empty (e.g., after schema migration wipe),
-                    // automatically pull the last 50 items from the cloud.
+                    // Auto-restore cloud history for a genuinely empty local store.
                     guard !hasAttemptedAutoRestore, autoRestoreTask == nil else { return }
                     hasAttemptedAutoRestore = true
                     autoRestoreTask = Task { @MainActor in
@@ -180,5 +190,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    private func presentPersistenceError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "ClipSync Paused to Protect Your History"
+        alert.informativeText = "ClipSync could not open local clipboard history. No database or image files were deleted. Clipboard capture and cloud sync are paused.\n\n\(message)"
+        alert.alertStyle = .critical
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 }

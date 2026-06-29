@@ -18,6 +18,7 @@ public final class AppState: ObservableObject {
     public static let shared = AppState()
     
     private init() {
+        guard !RuntimeEnvironment.isRunningTests else { return }
         checkConfiguration()
     }
     

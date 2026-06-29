@@ -68,52 +68,59 @@ enum ClipboardHistoryStore {
 class AppDependencies {
     static let shared = AppDependencies()
     private var retentionTimer: Timer?
-    let appState = AppState.shared
-    let syncEngine = SyncEngine()
-    let modelContainer: ModelContainer = {
-        let schema = Schema([LocalClipboardItem.self])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
-        do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
-        } catch {
-            // Schema migration failed — delete old store and retry
-            AppLogger.shared.error(
-                "ModelContainer creation failed, deleting old store", category: .database,
-                error: error)
-            let storeURL = modelConfiguration.url
-            let fm = FileManager.default
-            // Remove the main SQLite file and WAL/SHM sidecars
-            for url in [
-                storeURL,
-                storeURL.deletingLastPathComponent().appendingPathComponent(
-                    storeURL.lastPathComponent + "-wal"),
-                storeURL.deletingLastPathComponent().appendingPathComponent(
-                    storeURL.lastPathComponent + "-shm"),
-            ] {
-                try? fm.removeItem(at: url)
-            }
-            // Also remove the external storage directory SwiftData uses for @Attribute(.externalStorage)
-            let externalDir = storeURL.deletingLastPathComponent().appendingPathComponent(
-                ".LocalClipboardItem_SwiftData")
-            try? fm.removeItem(at: externalDir)
+    let appState: AppState
+    let syncEngine: SyncEngine
+    let modelContainer: ModelContainer
+    let persistenceErrorMessage: String?
 
-            // CRITICAL: Since we wiped the local DB, we must reset the catch-up cursor so it
-            // redownloads recent history from Supabase instead of thinking it's up to date.
-            Preferences.shared.lastSeenItemId = nil
-            SyncCursorStore.shared.clear()
-
-            do {
-                return try ModelContainer(for: schema, configurations: [modelConfiguration])
-            } catch {
-                // This is intentionally a fatalError: if the database can't be created even
-                // after deleting the old store, the app is in an unrecoverable state.
-                // SwiftData requires a valid ModelContainer to function at all.
-                fatalError("Could not create ModelContainer after migration cleanup: \(error)")
-            }
-        }
-    }()
+    var isPersistentStoreAvailable: Bool {
+        persistenceErrorMessage == nil
+    }
 
     init() {
+        appState = AppState.shared
+        syncEngine = SyncEngine()
+
+        if RuntimeEnvironment.isRunningTests {
+            do {
+                modelContainer = try PersistenceStoreManager.makeInMemoryFallback()
+            } catch {
+                fatalError("Could not create the isolated test container: \(error)")
+            }
+            persistenceErrorMessage = nil
+        } else {
+            do {
+                let storeManager = try PersistenceStoreManager.application()
+                let openedStore = try storeManager.openStore()
+                modelContainer = openedStore.container
+                persistenceErrorMessage = nil
+                if let snapshotURL = openedStore.migrationSnapshotURL {
+                    AppLogger.shared.info(
+                        "Created migration safety snapshot at \(snapshotURL.path)",
+                        category: .database
+                    )
+                }
+                if openedStore.relocatedLegacyStore {
+                    AppLogger.shared.info(
+                        "Relocated clipboard history into ClipSync's application support directory",
+                        category: .database
+                    )
+                }
+            } catch {
+                AppLogger.shared.error(
+                    "Persistent clipboard history is unavailable; ClipSync will pause capture and sync without deleting data",
+                    category: .database,
+                    error: error
+                )
+                do {
+                    modelContainer = try PersistenceStoreManager.makeInMemoryFallback()
+                } catch let fallbackError {
+                    fatalError("Could not create the recovery UI container: \(fallbackError)")
+                }
+                persistenceErrorMessage = error.localizedDescription
+            }
+        }
+
         syncEngine.modelContext = modelContainer.mainContext
         syncEngine.onLocalItemCopied = { [weak self] localItem in
             guard let self else { return nil }
@@ -219,11 +226,13 @@ class AppDependencies {
             return localItem.id
         }
 
-        // Run retention cleanup every 5 minutes
-        retentionTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
-            Task { @MainActor in
-                let context = AppDependencies.shared.modelContainer.mainContext
-                ClipboardHistoryStore.performRetentionCleanup(context: context)
+        if isPersistentStoreAvailable {
+            // Run retention cleanup every 5 minutes
+            retentionTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
+                Task { @MainActor in
+                    let context = AppDependencies.shared.modelContainer.mainContext
+                    ClipboardHistoryStore.performRetentionCleanup(context: context)
+                }
             }
         }
     }

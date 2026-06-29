@@ -13,9 +13,10 @@ drop table if exists public.clipboard_items cascade;
 drop table if exists public.clipboard_devices cascade;
 
 create table public.clipboard_devices (
-    channel_id text not null,
+    channel_id text not null check (channel_id ~ '^[0-9a-f]{64}$'),
     device_id uuid not null,
-    profile_ciphertext text not null,
+    profile_ciphertext text not null
+        check (octet_length(profile_ciphertext) <= 65536),
     profile_version smallint not null default 1 check (profile_version > 0),
     created_at timestamptz not null default timezone('utc', now()),
     updated_at timestamptz not null default timezone('utc', now()),
@@ -34,14 +35,15 @@ create table public.clipboard_device_credentials (
 
 create table public.clipboard_items (
     id uuid primary key,
-    channel_id text not null,
+    channel_id text not null check (channel_id ~ '^[0-9a-f]{64}$'),
     device_id uuid not null,
     kind text not null check (kind in ('text', 'image')),
     payload_version smallint not null default 1 check (payload_version > 0),
-    ciphertext text,
-    image_path text,
-    thumbnail_ciphertext text,
-    mime_type text,
+    ciphertext text check (ciphertext is null or octet_length(ciphertext) <= 6700000),
+    image_path text check (image_path is null or octet_length(image_path) <= 512),
+    thumbnail_ciphertext text
+        check (thumbnail_ciphertext is null or octet_length(thumbnail_ciphertext) <= 2000000),
+    mime_type text check (mime_type is null or octet_length(mime_type) <= 255),
     created_at timestamptz not null default timezone('utc', now()),
     foreign key (channel_id, device_id)
         references public.clipboard_devices(channel_id, device_id),
@@ -97,13 +99,13 @@ declare
     v_secret_hash bytea;
     v_stored_hash bytea;
 begin
-    if length(p_channel_id) <> 64 then
+    if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
         raise exception 'Invalid channel identifier' using errcode = '22023';
     end if;
     if p_profile_ciphertext is null or p_profile_ciphertext = '' then
         raise exception 'Encrypted device profile is required' using errcode = '22023';
     end if;
-    if p_device_secret is null or length(p_device_secret) < 43 then
+    if p_device_secret is null or p_device_secret !~ '^[A-Za-z0-9_-]{43}$' then
         raise exception 'Invalid device credential' using errcode = '22023';
     end if;
 
@@ -144,15 +146,22 @@ create or replace function public.get_clipboard_devices(
     p_channel_id text
 )
 returns setof public.clipboard_devices
-language sql
+language plpgsql
 stable
 security definer
 set search_path = ''
 as $$
-    select devices.*
-      from public.clipboard_devices as devices
-     where devices.channel_id = p_channel_id
-     order by devices.created_at asc, devices.device_id asc;
+begin
+    if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
+        raise exception 'Invalid channel identifier' using errcode = '22023';
+    end if;
+
+    return query
+        select devices.*
+          from public.clipboard_devices as devices
+         where devices.channel_id = p_channel_id
+         order by devices.created_at asc, devices.device_id asc;
+end;
 $$;
 
 create or replace function public.insert_clipboard_item(
@@ -175,6 +184,16 @@ as $$
 declare
     v_authorized boolean;
 begin
+    if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
+        raise exception 'Invalid channel identifier' using errcode = '22023';
+    end if;
+    if p_device_secret is null or p_device_secret !~ '^[A-Za-z0-9_-]{43}$' then
+        raise exception 'Invalid device credential' using errcode = '22023';
+    end if;
+    if p_payload_version is null or p_payload_version <= 0 then
+        raise exception 'Invalid payload version' using errcode = '22023';
+    end if;
+
     select exists (
         select 1
           from public.clipboard_device_credentials as credentials
@@ -221,26 +240,33 @@ create or replace function public.get_clipboard_items_paginated(
     p_device_id uuid default null
 )
 returns setof public.clipboard_items
-language sql
+language plpgsql
 stable
 security definer
 set search_path = ''
 as $$
-    select items.*
-      from public.clipboard_items as items
-     where items.channel_id = p_channel_id
-       and (p_device_id is null or items.device_id = p_device_id)
-       and (
-           p_before_timestamp is null
-           or items.created_at < p_before_timestamp
-           or (
-               items.created_at = p_before_timestamp
-               and p_before_id is not null
-               and items.id < p_before_id
+begin
+    if p_channel_id is null or p_channel_id !~ '^[0-9a-f]{64}$' then
+        raise exception 'Invalid channel identifier' using errcode = '22023';
+    end if;
+
+    return query
+        select items.*
+          from public.clipboard_items as items
+         where items.channel_id = p_channel_id
+           and (p_device_id is null or items.device_id = p_device_id)
+           and (
+               p_before_timestamp is null
+               or items.created_at < p_before_timestamp
+               or (
+                   items.created_at = p_before_timestamp
+                   and p_before_id is not null
+                   and items.id < p_before_id
+               )
            )
-       )
-     order by items.created_at desc, items.id desc
-     limit greatest(1, least(p_limit, 100));
+         order by items.created_at desc, items.id desc
+         limit greatest(1, least(coalesce(p_limit, 50), 100));
+end;
 $$;
 
 revoke execute on function public.register_clipboard_device(text, uuid, text, smallint, text)
@@ -264,9 +290,20 @@ grant execute on function public.get_clipboard_items_paginated(text, integer, ti
 alter publication supabase_realtime add table public.clipboard_devices;
 alter publication supabase_realtime add table public.clipboard_items;
 
-insert into storage.buckets (id, name, public)
-values ('clipboard-images', 'clipboard-images', false)
-on conflict (id) do update set public = excluded.public;
+insert into storage.buckets (
+    id, name, public, file_size_limit, allowed_mime_types
+)
+values (
+    'clipboard-images',
+    'clipboard-images',
+    false,
+    51000000,
+    array['application/octet-stream']::text[]
+)
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
 
 drop policy if exists "Allow all access to clipboard-images" on storage.objects;
 drop policy if exists "ClipSync encrypted image insert" on storage.objects;

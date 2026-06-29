@@ -451,6 +451,10 @@ public final class SyncEngine: ObservableObject {
         }
         NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
     }
+
+    public func copySensitiveTextToClipboard(_ text: String) {
+        clipboardMonitor.writeToClipboard(.text(text, rtfData: nil))
+    }
     
     
     // MARK: - Cloud Restore & Browse

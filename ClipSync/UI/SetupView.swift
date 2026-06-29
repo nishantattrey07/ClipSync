@@ -6,6 +6,7 @@ public struct SetupView: View {
     @State private var projectURL = ""
     @State private var publishableKey = ""
     @State private var clipboardSecret = ""
+    @State private var revealSecret = false
     @State private var deviceName = Preferences.shared.deviceName
     @State private var isConnecting = false
     @State private var errorMessage: String? = nil
@@ -15,6 +16,8 @@ public struct SetupView: View {
     }
     
     public var body: some View {
+        let secretAssessment = ChannelSecretPolicy.assess(clipboardSecret)
+
         VStack(spacing: 20) {
             Image(systemName: "arrow.triangle.2.circlepath.doc.on.clipboard")
                 .resizable()
@@ -38,8 +41,42 @@ public struct SetupView: View {
                 SecureField("Anon/Publishable Key", text: $publishableKey)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                 
-                SecureField("E2E Encryption Secret", text: $clipboardSecret)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Group {
+                            if revealSecret {
+                                TextField("E2E Encryption Secret", text: $clipboardSecret)
+                            } else {
+                                SecureField("E2E Encryption Secret", text: $clipboardSecret)
+                            }
+                        }
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+
+                        Button(action: { revealSecret.toggle() }) {
+                            Image(systemName: revealSecret ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(revealSecret ? "Hide secret" : "Show secret")
+
+                        Button(action: copySecret) {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clipboardSecret.isEmpty)
+                        .help("Copy secret")
+                    }
+
+                    HStack {
+                        Text(secretAssessment.message)
+                            .font(.caption)
+                            .foregroundColor(secretAssessmentColor(secretAssessment))
+                        Spacer()
+                        Button("Generate") {
+                            generateSecret()
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
 
                 TextField("This device's name", text: $deviceName)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -66,7 +103,7 @@ public struct SetupView: View {
             .disabled(
                 projectURL.isEmpty
                     || publishableKey.isEmpty
-                    || clipboardSecret.isEmpty
+                    || !secretAssessment.isAccepted
                     || deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || isConnecting
             )
@@ -74,9 +111,18 @@ public struct SetupView: View {
         }
         .padding(30)
         .frame(width: 350)
+        .task {
+            if clipboardSecret.isEmpty {
+                generateSecret()
+            }
+        }
     }
     
     private func connect() {
+        guard ChannelSecretPolicy.assess(clipboardSecret).isAccepted else {
+            errorMessage = ChannelSecretPolicy.assess(clipboardSecret).message
+            return
+        }
         isConnecting = true
         errorMessage = nil
         
@@ -100,6 +146,28 @@ public struct SetupView: View {
                 errorMessage = error.localizedDescription
                 isConnecting = false
             }
+        }
+    }
+
+    private func generateSecret() {
+        do {
+            clipboardSecret = try ChannelSecretPolicy.generate()
+            errorMessage = nil
+        } catch {
+            errorMessage = "Could not generate a secure secret: \(error.localizedDescription)"
+        }
+    }
+
+    private func copySecret() {
+        AppDependencies.shared.syncEngine.copySensitiveTextToClipboard(clipboardSecret)
+    }
+
+    private func secretAssessmentColor(_ assessment: ChannelSecretAssessment) -> Color {
+        switch assessment {
+        case .generated: .green
+        case .custom: .orange
+        case .empty: .secondary
+        case .tooShort: .red
         }
     }
 }

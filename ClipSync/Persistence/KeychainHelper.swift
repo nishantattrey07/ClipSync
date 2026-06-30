@@ -3,7 +3,6 @@ import Security
 
 enum ClipSyncKeychainPolicy {
     static let service = "com.nishantattrey.ClipSync.credentials"
-    static let usesDataProtectionKeychain = true
     static let isThisDeviceOnly = true
 }
 
@@ -58,8 +57,7 @@ public final class KeychainHelper {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: key,
-            kSecUseDataProtectionKeychain as String: ClipSyncKeychainPolicy.usesDataProtectionKeychain
+            kSecAttrAccount as String: key
         ]
     }
     
@@ -284,7 +282,8 @@ public enum KeychainError: LocalizedError {
         case .invalidData:
             return "The saved ClipSync Keychain data is malformed."
         case .unhandledError(let status):
-            return "Keychain operation failed with status \(status)."
+            let systemMessage = SecCopyErrorMessageString(status, nil) as String?
+            return "Keychain operation failed (\(status)): \(systemMessage ?? "Unknown macOS Keychain error")."
         }
     }
 }

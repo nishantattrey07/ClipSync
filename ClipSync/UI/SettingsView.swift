@@ -31,9 +31,10 @@ public struct SettingsView: View {
     
     public var body: some View {
         let credentials = try? KeychainHelper.shared.readCredentials()
-        let url = credentials?.supabaseURL ?? "Not configured"
-        let pubKey = credentials?.publishableKey != nil ? "••••••••••••••••" : "Not configured"
-        let secKey = credentials?.clipboardSecret != nil ? "••••••••••••••••" : "Not configured"
+        let unavailableValue = identityStore.errorMessage == nil ? "Not configured" : "Keychain unavailable"
+        let url = credentials?.supabaseURL ?? unavailableValue
+        let pubKey = credentials?.publishableKey != nil ? "••••••••••••••••" : unavailableValue
+        let secKey = credentials?.clipboardSecret != nil ? "••••••••••••••••" : unavailableValue
         
         ScrollView {
             VStack(spacing: 16) {
@@ -456,9 +457,7 @@ public struct SettingsView: View {
             
             if connectionShowsRetry {
                 Button("Retry") {
-                    syncEngine.stop()
-                    syncEngine.syncStatus = .idle
-                    appState.checkConfiguration()
+                    retryConnection()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -501,7 +500,11 @@ public struct SettingsView: View {
             if case .error = syncEngine.syncStatus { return "The connection is active but a sync operation failed." }
             return "Supabase connection is active."
         case .connecting: return "Establishing connection..."
-        case .error: return "Check your credentials and network connection."
+        case .error:
+            if identityStore.errorMessage != nil {
+                return "Keychain access failed. Local clipboard history remains available."
+            }
+            return "Check your credentials and network connection."
         case .unconfigured: return "Go to Home to set up your Supabase connection."
         }
     }
@@ -510,5 +513,20 @@ public struct SettingsView: View {
         if case .error = appState.state { return true }
         if case .error = syncEngine.syncStatus { return true }
         return false
+    }
+
+    private func retryConnection() {
+        syncEngine.stop()
+        syncEngine.syncStatus = .idle
+        if identityStore.identity == nil {
+            do {
+                try appState.retryDeviceIdentityAccess()
+                identityRecoveryResult = nil
+            } catch {
+                identityRecoveryResult = error.localizedDescription
+            }
+        } else {
+            appState.checkConfiguration()
+        }
     }
 }

@@ -18,7 +18,7 @@ public enum SharedItemFailure: Equatable {
 
 public struct SharedClipboardItem: Identifiable, Equatable {
     public let id: UUID
-    public let kind: String
+    public let kind: ClipboardItemKind
     public let deviceId: UUID
     public let timestamp: Date
     public let payloadVersion: Int16
@@ -30,7 +30,7 @@ public struct SharedClipboardItem: Identifiable, Equatable {
     public var failure: SharedItemFailure? = nil
 
     public var hasFullContent: Bool {
-        kind == "text" ? rawData != nil : rawData != nil
+        rawData != nil
     }
 }
 
@@ -204,7 +204,7 @@ public final class SharedItemsStore: ObservableObject {
         guard let keys else { throw SharedItemsError.notConfigured }
         guard var item = item(id: id) else { throw SharedItemsError.itemMissing }
         if item.rawData != nil { return item }
-        guard item.kind == "image", let imagePath = item.imagePath else {
+        guard item.kind == .image, let imagePath = item.imagePath else {
             throw SharedItemsError.contentUnavailable
         }
 
@@ -221,7 +221,7 @@ public final class SharedItemsStore: ObservableObject {
         guard record.payloadVersion == 1 else {
             return SharedClipboardItem(
                 id: record.id,
-                kind: record.kind,
+                kind: ClipboardItemKind(persistedValue: record.kind),
                 deviceId: record.deviceId,
                 timestamp: record.createdAt,
                 payloadVersion: record.payloadVersion,
@@ -233,11 +233,12 @@ public final class SharedItemsStore: ObservableObject {
             )
         }
 
-        var preview = record.kind == "text" ? "Encrypted text" : "Image"
+        let kind = ClipboardItemKind(persistedValue: record.kind)
+        var preview = kind == .text ? "Encrypted text" : "Image"
         var rawData: Data?
         var thumbnailData: Data?
 
-        if record.kind == "text",
+        if kind == .text,
            let ciphertext = record.ciphertext,
            let encrypted = Data(base64Encoded: ciphertext),
            let decrypted = try? Encryption.decrypt(encrypted, using: keys.encryptionKey) {
@@ -247,7 +248,7 @@ public final class SharedItemsStore: ObservableObject {
             }
         }
 
-        if record.kind == "image",
+        if kind == .image,
            let ciphertext = record.thumbnailCiphertext,
            let encrypted = Data(base64Encoded: ciphertext) {
             thumbnailData = try? Encryption.decrypt(encrypted, using: keys.encryptionKey)
@@ -255,7 +256,7 @@ public final class SharedItemsStore: ObservableObject {
 
         return SharedClipboardItem(
             id: record.id,
-            kind: record.kind,
+            kind: kind,
             deviceId: record.deviceId,
             timestamp: record.createdAt,
             payloadVersion: record.payloadVersion,

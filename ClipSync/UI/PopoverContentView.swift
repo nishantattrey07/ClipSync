@@ -160,7 +160,7 @@ public struct PopoverContentView: View {
         let query = searchText.lowercased()
         return items.filter { item in
             item.preview.lowercased().contains(query) ||
-            (item.kind == "text" && item.rawData.flatMap({ String(data: $0, encoding: .utf8) })?.lowercased().contains(query) == true)
+            (item.clipboardKind == .text && item.rawData.flatMap({ String(data: $0, encoding: .utf8) })?.lowercased().contains(query) == true)
         }
     }
 
@@ -331,14 +331,14 @@ struct PopoverRowView: View {
     }
     
     private static func computeFullText(item: LocalClipboardItem) -> String {
-        if item.kind == "text", let data = item.rawData, let text = String(data: data, encoding: .utf8) {
+        if item.clipboardKind == .text, let data = item.rawData, let text = String(data: data, encoding: .utf8) {
             return text
         }
         return item.preview
     }
     
     private static func computeDetectedURL(item: LocalClipboardItem) -> URL? {
-        guard item.kind == "text" else { return nil }
+        guard item.clipboardKind == .text else { return nil }
         let text = computeFullText(item: item).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text),
               let scheme = url.scheme,
@@ -350,7 +350,7 @@ struct PopoverRowView: View {
     }
     
     private static func computeDetectedColor(item: LocalClipboardItem) -> NSColor? {
-        guard item.kind == "text" else { return nil }
+        guard item.clipboardKind == .text else { return nil }
         let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if text.hasPrefix("#") {
@@ -386,7 +386,7 @@ struct PopoverRowView: View {
     private var rowContent: some View {
         HStack(alignment: .top, spacing: 12) {
             // Only show image if present, use thumbnail if available
-            if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
+            if item.clipboardKind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -426,7 +426,7 @@ struct PopoverRowView: View {
                     .font(.system(size: 13))
                     .lineLimit(2)
                     .foregroundColor(.primary)
-                    .help(item.kind == "text" ? cachedFullText : "")
+                    .help(item.clipboardKind == .text ? cachedFullText : "")
                 
                 // URL Preview
                 if let url = cachedDetectedURL {
@@ -470,17 +470,17 @@ struct PopoverRowView: View {
                         .accessibilityLabel(item.isBookmarked ? "Remove bookmark" : "Add bookmark")
                         
                         // Sync Button
-                        if item.syncState == "synced" {
+                        if item.outboundState == .synced {
                             Image(systemName: "cloud.fill")
                                 .foregroundColor(.green)
                                 .font(.system(size: 11))
                                 .accessibilityLabel("Synced to cloud")
-                        } else if item.syncState == SyncEngine.OutboundState.uploading.rawValue {
+                        } else if item.outboundState == .uploading {
                             ProgressView()
                                 .controlSize(.mini)
                                 .help("Uploading")
                                 .accessibilityLabel("Uploading to cloud")
-                        } else if item.syncState == SyncEngine.OutboundState.retryWaiting.rawValue {
+                        } else if item.outboundState == .retryWaiting {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
                             }) {
@@ -491,8 +491,8 @@ struct PopoverRowView: View {
                             .help(item.syncError ?? "Waiting to retry")
                             .accessibilityLabel("Retry cloud upload")
                             .accessibilityHint(item.syncError ?? "The upload is waiting to retry")
-                        } else if item.syncState == SyncEngine.OutboundState.terminalFailure.rawValue
-                                    || item.syncState == "failed" {
+                        } else if item.outboundState == .terminalFailure
+                                    || item.outboundState == .legacyFailed {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
                             }) {
@@ -503,7 +503,7 @@ struct PopoverRowView: View {
                             .help(item.syncError ?? "Upload failed. Click to retry.")
                             .accessibilityLabel("Retry failed cloud upload")
                             .accessibilityHint(item.syncError ?? "Upload failed")
-                        } else if item.syncState == SyncEngine.OutboundState.pending.rawValue {
+                        } else if item.outboundState == .pending {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
                             }) {
@@ -567,7 +567,7 @@ struct PopoverRowView: View {
         .contentShape(Rectangle())
         .focusable()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(item.kind == "image" ? "Copied image" : item.preview)
+        .accessibilityLabel(item.clipboardKind == .image ? "Copied image" : item.preview)
         .accessibilityHint("Press Return to copy this item")
         .accessibilityAction(named: "Copy") {
             copyItem()
@@ -797,7 +797,7 @@ struct CloudRowView: View {
     @State private var isBookmarking = false
 
     private var detectedURL: URL? {
-        guard item.kind == "text",
+        guard item.kind == .text,
               let rawData = item.rawData,
               let text = String(data: rawData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               let url = URL(string: text),
@@ -813,7 +813,7 @@ struct CloudRowView: View {
         let localState = localAvailability.state(for: item.id)
         HStack(alignment: .top, spacing: 12) {
             // Thumbnail for images
-            if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
+            if item.kind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -925,7 +925,7 @@ struct CloudRowView: View {
         .contentShape(Rectangle())
         .focusable()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(item.kind == "image" ? "Shared image" : item.preview)
+        .accessibilityLabel(item.kind == .image ? "Shared image" : item.preview)
         .accessibilityHint("Press Return to copy this Shared item")
         .accessibilityAction(named: "Copy") {
             copyItem()

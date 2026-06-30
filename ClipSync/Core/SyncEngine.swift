@@ -17,17 +17,23 @@ public final class SyncEngine: ObservableObject {
     @Published public var activeItemId: UUID?
     @Published public private(set) var realtimeState: RealtimeConnectionState = .idle
 
-    public let sharedStore = SharedItemsStore.shared
-    public let deviceDirectory = DeviceDirectoryStore.shared
-    
     public var onLocalItemCopied: ((LocalClipboardItem) -> UUID?)?
     public var modelContext: SwiftData.ModelContext?
     
-    private let clipboardMonitor = ClipboardMonitor()
-    private let realtimeManager = RealtimeManager()
-    private let catchUpManager = CatchUpManager()
-    private let inboundJournal = InboundItemJournal()
+    private let sharedStore: any SharedItemsStoring
+    private let deviceDirectory: any DeviceDirectoryManaging
+    private let clipboardMonitor: any ClipboardMonitoring
+    private let realtimeManager: any RealtimeManaging
+    private let catchUpManager: any CatchUpManaging
+    private let inboundJournal: any InboundItemJournaling
     private let outboundRepository: any OutboundClipboardRepositoryProtocol
+    private let clipboardRepository: any ClipboardRepositoryProtocol
+    private let deviceIdentityStore: any DeviceIdentityProviding
+    private let appState: any AppStateProviding
+    private let preferences: any PreferencesProviding
+    private let cursorStore: any SyncCursorStoring
+    private let notificationCenter: NotificationCenter
+    private let clock: SyncClock
     
     private var outboundDrainTask: Task<Void, Never>?
     private var outboundRetryTask: Task<Void, Never>?
@@ -38,23 +44,6 @@ public final class SyncEngine: ObservableObject {
     
     private var isRunning = false
     
-    struct UploadSnapshot {
-        let id: UUID
-        let kind: String
-        let rawData: Data
-        let thumbnailData: Data?
-        let mimeType: String?
-    }
-
-    enum OutboundState: String {
-        case local
-        case pending
-        case uploading
-        case retryWaiting
-        case synced
-        case terminalFailure
-    }
-
     struct PreparedUpload: Sendable {
         let ciphertext: String?
         let encryptedImage: Data?
@@ -62,11 +51,24 @@ public final class SyncEngine: ObservableObject {
     }
     
     public convenience init() {
-        self.init(outboundRepository: ClipboardRepository.shared)
+        self.init(dependencies: .live())
     }
 
-    init(outboundRepository: any OutboundClipboardRepositoryProtocol) {
-        self.outboundRepository = outboundRepository
+    init(dependencies: SyncEngineDependencies) {
+        self.sharedStore = dependencies.sharedStore
+        self.deviceDirectory = dependencies.deviceDirectory
+        self.clipboardMonitor = dependencies.clipboardMonitor
+        self.realtimeManager = dependencies.realtimeManager
+        self.catchUpManager = dependencies.catchUpManager
+        self.inboundJournal = dependencies.inboundJournal
+        self.outboundRepository = dependencies.outboundRepository
+        self.clipboardRepository = dependencies.clipboardRepository
+        self.deviceIdentityStore = dependencies.deviceIdentityStore
+        self.appState = dependencies.appState
+        self.preferences = dependencies.preferences
+        self.cursorStore = dependencies.cursorStore
+        self.notificationCenter = dependencies.notificationCenter
+        self.clock = dependencies.clock
         clipboardMonitor.onClipboardChanged = { [weak self] content in
             self?.handleClipboardChange(content)
         }
@@ -96,13 +98,13 @@ public final class SyncEngine: ObservableObject {
     public func startLocalMonitoring() {
         AppLogger.shared.info("startLocalMonitoring called", category: .clipboard)
         recoverInterruptedUploads()
-        clipboardMonitor.startMonitoring()
+        clipboardMonitor.startMonitoring(interval: 1.0)
     }
     
     public func startRemoteSync() {
         AppLogger.shared.info("startRemoteSync called", category: .sync)
         guard !isRunning else { return } // Idempotent start
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        guard let derivedKeys = appState.derivedKeys else { return }
         isRunning = true
         realtimeState = .connecting
         let channelIdStr = derivedKeys.channelId
@@ -115,7 +117,7 @@ public final class SyncEngine: ObservableObject {
             do {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
                 try await deviceDirectory.refresh()
-                await sharedStore.loadInitial()
+                await sharedStore.loadInitial(deviceFilter: nil)
                 await drainRealtimeJournal(channelId: channelIdStr, derivedKeys: derivedKeys)
                 try await catchUpAndStoreMissedItems(channelId: channelIdStr, derivedKeys: derivedKeys)
                 
@@ -148,7 +150,7 @@ public final class SyncEngine: ObservableObject {
         AppLogger.shared.debug("handleClipboardChange called", category: .clipboard)
         debounceTask?.cancel()
         debounceTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000) // 300ms debounce
+            try? await clock.sleep(0.3)
             guard !Task.isCancelled else { 
                 AppLogger.shared.debug("debounceTask cancelled", category: .clipboard)
                 return 
@@ -160,7 +162,7 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func catchUpAfterReconnect() async {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        guard let derivedKeys = appState.derivedKeys else { return }
         scheduleOutboundDrain()
         
         do {
@@ -175,7 +177,7 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func catchUpAndStoreMissedItems(channelId: String, derivedKeys: DerivedKeys) async throws {
-        var cursor = SyncCursorStore.shared.load(channelId: channelId)
+        var cursor = cursorStore.load(channelId: channelId)
         var processedCount = 0
 
         while true {
@@ -187,7 +189,7 @@ public final class SyncEngine: ObservableObject {
                 if let existingFailure = inboundJournal.entry(id: item.id) {
                     if existingFailure.failureKind == .retryable,
                        let nextRetryAt = existingFailure.nextRetryAt,
-                       nextRetryAt > Date() {
+                       nextRetryAt > clock.now() {
                         publishFailure(existingFailure)
                         scheduleInboundRetry(channelId: channelId, derivedKeys: derivedKeys)
                         throw InboundSyncError.retryScheduled(nextRetryAt)
@@ -224,7 +226,7 @@ public final class SyncEngine: ObservableObject {
                 }
             }
 
-            if page.count < CatchUpManager.pageSize { break }
+            if page.count < catchUpManager.pageSize { break }
         }
 
         AppLogger.shared.info(
@@ -245,9 +247,9 @@ public final class SyncEngine: ObservableObject {
         // 1. Unconditionally create and save the local item
         let itemId = UUID()
         self.activeItemId = itemId
-        let deviceId = DeviceIdentityStore.shared.deviceId
+        let deviceId = deviceIdentityStore.deviceId
         
-        let kindStr: String
+        let kind: ClipboardItemKind
         let previewStr: String
         var rawData: Data? = nil
         var mimeType: String? = nil
@@ -257,12 +259,12 @@ public final class SyncEngine: ObservableObject {
         
         switch content {
         case .text(let text, let rtf):
-            kindStr = "text"
+            kind = .text
             previewStr = text.count > 100 ? String(text.prefix(100)) + "..." : text
             rawData = text.data(using: .utf8)
             rtfData = rtf
         case .image(let data, let mime, let thumb):
-            kindStr = "image"
+            kind = .image
             previewStr = "Copied Image"
             rawData = data
             mimeType = mime
@@ -276,17 +278,17 @@ public final class SyncEngine: ObservableObject {
             canonicalBytes.map(Self.stableContentHash)
         }.value
         
-        let shouldAutoSync = Preferences.shared.autoSyncEnabled
+        let shouldAutoSync = preferences.autoSyncEnabled
         let localItem = LocalClipboardItem(
             id: itemId,
-            kind: kindStr,
+            kind: kind,
             preview: previewStr,
             sourceDevice: deviceId?.uuidString ?? "This device",
-            timestamp: Date(),
+            timestamp: clock.now(),
             isFromThisDevice: true,
-            syncState: shouldAutoSync ? OutboundState.pending.rawValue : OutboundState.local.rawValue,
+            syncState: shouldAutoSync ? .pending : .local,
             contentHash: contentHash,
-            syncUpdatedAt: Date(),
+            syncUpdatedAt: clock.now(),
             syncRequestedAutomatically: shouldAutoSync,
             isBookmarked: false,
             rawData: rawData,
@@ -313,12 +315,8 @@ public final class SyncEngine: ObservableObject {
     public func cancelSync(itemId: UUID) {
         guard let context = modelContext,
               let item = fetchLocalItem(id: itemId, context: context),
-              item.syncState != OutboundState.synced.rawValue else { return }
-        item.syncState = OutboundState.local.rawValue
-        item.syncError = nil
-        item.syncNextRetryAt = nil
-        item.syncAttemptCount = 0
-        item.syncRequestedAutomatically = false
+              item.outboundState != .synced else { return }
+        guard applyTransition(.cancel, to: item) else { return }
         clearPreparedUpload(item)
         saveContext(context, message: "Failed to cancel outbound sync")
         if currentOutboundItemId == itemId {
@@ -329,13 +327,8 @@ public final class SyncEngine: ObservableObject {
     public func syncItemManually(itemId: UUID) {
         guard let context = modelContext else { return }
         guard let item = fetchLocalItem(id: itemId, context: context),
-              item.syncState != OutboundState.synced.rawValue else { return }
-        item.syncState = OutboundState.pending.rawValue
-        item.syncError = nil
-        item.syncNextRetryAt = nil
-        item.syncAttemptCount = 0
-        item.syncRequestedAutomatically = false
-        item.syncUpdatedAt = Date()
+              item.outboundState != .synced else { return }
+        guard applyTransition(.queueManual, to: item) else { return }
         clearPreparedUpload(item)
         if saveContext(context, message: "Failed to enqueue manual sync") {
             scheduleOutboundDrain()
@@ -348,7 +341,7 @@ public final class SyncEngine: ObservableObject {
 
     private func scheduleOutboundDrain() {
         guard isRunning,
-              AppState.shared.derivedKeys != nil,
+              appState.derivedKeys != nil,
               outboundDrainTask == nil else { return }
         outboundRetryTask?.cancel()
         outboundRetryTask = nil
@@ -363,7 +356,7 @@ public final class SyncEngine: ObservableObject {
             outboundDrainTask = nil
             if isRunning,
                let context = modelContext,
-               let keys = AppState.shared.derivedKeys,
+               let keys = appState.derivedKeys,
                nextEligibleOutboundItem(context: context, channelId: keys.channelId) != nil {
                 scheduleOutboundDrain()
             } else {
@@ -371,7 +364,7 @@ public final class SyncEngine: ObservableObject {
             }
         }
         guard let context = modelContext,
-              let keys = AppState.shared.derivedKeys else { return }
+              let keys = appState.derivedKeys else { return }
 
         while isRunning, !Task.isCancelled,
               let item = nextEligibleOutboundItem(context: context, channelId: keys.channelId) {
@@ -381,22 +374,19 @@ public final class SyncEngine: ObservableObject {
         if case .sending = syncStatus { syncStatus = .idle }
     }
 
-    private func uploadQueuedItem(id: UUID, keys: DerivedKeys, context: ModelContext) async {
+    func uploadQueuedItem(id: UUID, keys: DerivedKeys, context: ModelContext) async {
         guard let item = fetchLocalItem(id: id, context: context) else { return }
         let identity: DeviceIdentity
         let prepared: PreparedUpload
         do {
-            identity = try DeviceIdentityStore.shared.requireIdentity()
+            identity = try deviceIdentityStore.requireIdentity()
             prepared = try await prepareUpload(for: item, keys: keys, context: context)
         } catch {
             markOutboundFailure(item, error: error, context: context)
             return
         }
 
-        item.syncState = OutboundState.uploading.rawValue
-        item.syncAttemptCount += 1
-        item.syncNextRetryAt = nil
-        item.syncUpdatedAt = Date()
+        guard applyTransition(.beginUpload, to: item) else { return }
         guard saveContext(context, message: "Failed to mark queued item as uploading") else {
             markOutboundFailure(
                 item,
@@ -408,13 +398,13 @@ public final class SyncEngine: ObservableObject {
         syncStatus = .sending
 
         do {
-            if item.kind == "text" {
+            if item.clipboardKind == .text {
                 _ = try await outboundRepository.insertClipboardItem(
                     id: item.id,
                     channelId: keys.channelId,
                     deviceId: identity.deviceId,
                     deviceSecret: identity.secret,
-                    kind: "text",
+                    kind: ClipboardItemKind.text.persistedValue,
                     payloadVersion: 1,
                     ciphertext: prepared.ciphertext,
                     imagePath: nil,
@@ -434,7 +424,7 @@ public final class SyncEngine: ObservableObject {
                     channelId: keys.channelId,
                     deviceId: identity.deviceId,
                     deviceSecret: identity.secret,
-                    kind: "image",
+                    kind: ClipboardItemKind.image.persistedValue,
                     payloadVersion: 1,
                     ciphertext: nil,
                     imagePath: storagePath,
@@ -444,19 +434,14 @@ public final class SyncEngine: ObservableObject {
             }
 
             guard let fresh = fetchLocalItem(id: id, context: context) else { return }
-            fresh.syncState = OutboundState.synced.rawValue
-            fresh.syncError = nil
-            fresh.syncNextRetryAt = nil
-            fresh.syncUpdatedAt = Date()
-            fresh.syncedAt = Date()
+            guard applyTransition(.uploadSucceeded, to: fresh) else { return }
             clearPreparedUpload(fresh)
             saveContext(context, message: "Failed to mark queued item as synced")
         } catch {
             guard let fresh = fetchLocalItem(id: id, context: context) else { return }
             if Task.isCancelled {
-                if fresh.syncState == OutboundState.uploading.rawValue {
-                    fresh.syncState = OutboundState.pending.rawValue
-                    fresh.syncUpdatedAt = Date()
+                if fresh.outboundState == .uploading {
+                    _ = fresh.recoverInterruptedSyncIfNeeded(now: clock.now())
                     saveContext(context, message: "Failed to return cancelled upload to pending")
                 }
                 return
@@ -471,10 +456,10 @@ public final class SyncEngine: ObservableObject {
         context: ModelContext
     ) async throws -> PreparedUpload {
         if item.pendingChannelId == keys.channelId {
-            if item.kind == "text", let ciphertext = item.pendingCiphertext {
+            if item.clipboardKind == .text, let ciphertext = item.pendingCiphertext {
                 return PreparedUpload(ciphertext: ciphertext, encryptedImage: nil, thumbnailCiphertext: nil)
             }
-            if item.kind == "image", let image = item.pendingEncryptedImage {
+            if item.clipboardKind == .image, let image = item.pendingEncryptedImage {
                 return PreparedUpload(
                     ciphertext: nil,
                     encryptedImage: image,
@@ -490,13 +475,13 @@ public final class SyncEngine: ObservableObject {
         guard let rawData = item.rawData else {
             throw ClipboardRepositoryError.invalidUploadPayload
         }
-        let kind = item.kind
+        let kind = item.clipboardKind
         let thumbnailData = item.thumbnailData
-        guard kind == "text" || kind == "image" else {
+        guard kind == .text || kind == .image else {
             throw ClipboardRepositoryError.invalidUploadPayload
         }
         let prepared = try await Task.detached(priority: .utility) {
-            if kind == "text" {
+            if kind == .text {
                 return PreparedUpload(
                     ciphertext: try Encryption.encrypt(
                         rawData,
@@ -530,17 +515,23 @@ public final class SyncEngine: ObservableObject {
         let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [
             SortDescriptor(\.timestamp, order: .forward)
         ])
-        guard let items = try? context.fetch(descriptor) else { return nil }
-        let now = Date()
+        let items: [LocalClipboardItem]
+        do {
+            items = try context.fetch(descriptor)
+        } catch {
+            AppLogger.shared.error("Failed to fetch outbound queue", category: .database, error: error)
+            return nil
+        }
+        let currentTime = clock.now()
         return items.first { item in
             item.isFromThisDevice
                 && (item.pendingChannelId == nil || item.pendingChannelId == channelId)
-                && OutboundQueuePolicy.isEligible(
-                state: item.syncState,
+                && OutboundQueueStateMachine.isEligible(
+                state: item.outboundState,
                 nextRetryAt: item.syncNextRetryAt,
                 requestedAutomatically: item.syncRequestedAutomatically,
-                autoSyncEnabled: Preferences.shared.autoSyncEnabled,
-                now: now
+                autoSyncEnabled: preferences.autoSyncEnabled,
+                now: currentTime
             )
         }
     }
@@ -549,48 +540,58 @@ public final class SyncEngine: ObservableObject {
         guard isRunning,
               outboundRetryTask == nil,
               let context = modelContext,
-              let channelId = AppState.shared.derivedKeys?.channelId else { return }
+              let channelId = appState.derivedKeys?.channelId else { return }
         let descriptor = FetchDescriptor<LocalClipboardItem>()
-        guard let items = try? context.fetch(descriptor),
-              let nextDate = items.compactMap({ item -> Date? in
-                  guard item.syncState == OutboundState.retryWaiting.rawValue,
-                        item.pendingChannelId == nil || item.pendingChannelId == channelId,
-                        !item.syncRequestedAutomatically || Preferences.shared.autoSyncEnabled else {
-                      return nil
-                  }
-                  return item.syncNextRetryAt
-              }).min() else { return }
-        let delay = max(0, nextDate.timeIntervalSinceNow)
+        let items: [LocalClipboardItem]
+        do {
+            items = try context.fetch(descriptor)
+        } catch {
+            AppLogger.shared.error("Failed to fetch retry schedule", category: .database, error: error)
+            return
+        }
+        guard let nextDate = items.compactMap({ item -> Date? in
+            guard item.outboundState == .retryWaiting,
+                  item.pendingChannelId == nil || item.pendingChannelId == channelId,
+                  !item.syncRequestedAutomatically || preferences.autoSyncEnabled else {
+                return nil
+            }
+            return item.syncNextRetryAt
+        }).min() else { return }
+        let delay = max(0, nextDate.timeIntervalSince(clock.now()))
         outboundRetryTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let self else { return }
+            guard let self else { return }
+            try? await self.clock.sleep(delay)
+            guard !Task.isCancelled else { return }
             self.outboundRetryTask = nil
             self.scheduleOutboundDrain()
         }
     }
 
-    private func recoverInterruptedUploads() {
+    func recoverInterruptedUploads() {
         guard let context = modelContext else { return }
         let descriptor = FetchDescriptor<LocalClipboardItem>()
-        guard let items = try? context.fetch(descriptor) else { return }
-        var changed = false
-        for item in items {
-            if let recovered = OutboundQueuePolicy.recoveredState(from: item.syncState) {
-                item.syncState = recovered
-                item.syncUpdatedAt = Date()
-                changed = true
+        let items: [LocalClipboardItem]
+        do {
+            items = try context.fetch(descriptor)
+        } catch {
+            AppLogger.shared.error("Failed to inspect interrupted uploads", category: .database, error: error)
+            return
+        }
+        let recoveryTime = clock.now()
+        let changed = items.reduce(into: 0) { count, item in
+            if item.recoverInterruptedSyncIfNeeded(now: recoveryTime) {
+                count += 1
             }
         }
-        if changed { saveContext(context, message: "Failed to recover interrupted outbound work") }
+        if changed > 0 { saveContext(context, message: "Failed to recover interrupted outbound work") }
     }
 
     private func returnActiveUploadToPending() {
         guard let id = currentOutboundItemId,
               let context = modelContext,
               let item = fetchLocalItem(id: id, context: context),
-              item.syncState == OutboundState.uploading.rawValue else { return }
-        item.syncState = OutboundState.pending.rawValue
-        item.syncUpdatedAt = Date()
+              item.outboundState == .uploading else { return }
+        guard item.recoverInterruptedSyncIfNeeded(now: clock.now()) else { return }
         saveContext(context, message: "Failed to return active upload to pending")
     }
 
@@ -599,10 +600,10 @@ public final class SyncEngine: ObservableObject {
         error: Error,
         context: ModelContext
     ) {
-        item.syncState = OutboundState.terminalFailure.rawValue
-        item.syncError = error.localizedDescription
-        item.syncNextRetryAt = nil
-        item.syncUpdatedAt = Date()
+        guard applyTransition(
+            .failTerminal(message: error.localizedDescription),
+            to: item
+        ) else { return }
         saveContext(context, message: "Failed to persist terminal outbound failure")
         syncStatus = .error(error.localizedDescription)
     }
@@ -613,13 +614,13 @@ public final class SyncEngine: ObservableObject {
         context: ModelContext
     ) {
         if OutboundRetryPolicy.isRetryable(error) {
-            item.syncAttemptCount = max(1, item.syncAttemptCount)
-            item.syncState = OutboundState.retryWaiting.rawValue
-            item.syncError = error.localizedDescription
-            item.syncNextRetryAt = Date().addingTimeInterval(
-                OutboundRetryPolicy.delay(forAttempt: item.syncAttemptCount)
+            let retryAt = clock.now().addingTimeInterval(
+                OutboundRetryPolicy.delay(forAttempt: max(1, item.syncAttemptCount))
             )
-            item.syncUpdatedAt = Date()
+            guard applyTransition(
+                .scheduleRetry(message: error.localizedDescription, retryAt: retryAt),
+                to: item
+            ) else { return }
             saveContext(context, message: "Failed to persist outbound retry")
             syncStatus = .error(error.localizedDescription)
         } else {
@@ -630,14 +631,10 @@ public final class SyncEngine: ObservableObject {
     private func enqueueAutomaticSync(itemId: UUID) -> Bool {
         guard let context = modelContext,
               let item = fetchLocalItem(id: itemId, context: context),
-              item.syncState != OutboundState.synced.rawValue else { return false }
-        item.syncState = OutboundState.pending.rawValue
-        item.syncError = nil
-        item.syncNextRetryAt = nil
-        item.syncRequestedAutomatically = true
-        item.syncUpdatedAt = Date()
+              item.outboundState != .synced else { return false }
+        guard applyTransition(.queueAutomatic, to: item) else { return false }
         if item.pendingChannelId == nil {
-            item.pendingChannelId = AppState.shared.derivedKeys?.channelId
+            item.pendingChannelId = appState.derivedKeys?.channelId
         }
         return saveContext(context, message: "Failed to enqueue automatic sync")
     }
@@ -651,19 +648,19 @@ public final class SyncEngine: ObservableObject {
 
     private func fetchLocalItem(id: UUID, context: ModelContext) -> LocalClipboardItem? {
         let descriptor = FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == id })
-        return try? context.fetch(descriptor).first
+        do {
+            return try context.fetch(descriptor).first
+        } catch {
+            AppLogger.shared.error("Failed to fetch local clipboard item", category: .database, error: error)
+            return nil
+        }
     }
 
-    func uploadQueuedItemForTesting(id: UUID, keys: DerivedKeys) async {
-        guard let context = modelContext else { return }
-        await uploadQueuedItem(id: id, keys: keys, context: context)
-    }
-    
     private func receiveRealtimeItem(_ item: ClipboardItemRecord) async {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        guard let derivedKeys = appState.derivedKeys else { return }
 
         // Prevent echo
-        let deviceId = DeviceIdentityStore.shared.deviceId
+        let deviceId = deviceIdentityStore.deviceId
         if item.deviceId == deviceId { return }
 
         do {
@@ -683,7 +680,7 @@ public final class SyncEngine: ObservableObject {
 
         var attemptedIds = Set<UUID>()
         publishJournalFailures(channelId: channelId)
-        while let entry = inboundJournal.retryCandidates(channelId: channelId)
+        while let entry = inboundJournal.retryCandidates(channelId: channelId, now: clock.now())
             .first(where: { !attemptedIds.contains($0.record.id) }) {
             attemptedIds.insert(entry.record.id)
             do {
@@ -712,8 +709,9 @@ public final class SyncEngine: ObservableObject {
         let preview: String
         let thumbnailData: Data?
 
-        switch item.kind {
-        case "text":
+        let itemKind = ClipboardItemKind(persistedValue: item.kind)
+        switch itemKind {
+        case .text:
             guard let ciphertext = item.ciphertext,
                   let encryptedData = Data(base64Encoded: ciphertext) else {
                 throw InboundSyncError.invalidTextPayload
@@ -728,11 +726,11 @@ public final class SyncEngine: ObservableObject {
             }
             preview = text.count > 100 ? String(text.prefix(100)) + "..." : text
             thumbnailData = nil
-        case "image":
+        case .image:
             guard let imagePath = item.imagePath else {
                 throw InboundSyncError.missingImagePath
             }
-            let encryptedData = try await ClipboardRepository.shared.downloadImage(path: imagePath)
+            let encryptedData = try await clipboardRepository.downloadImage(path: imagePath)
             do {
                 rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
             } catch {
@@ -740,18 +738,18 @@ public final class SyncEngine: ObservableObject {
             }
             preview = "Received Image"
             thumbnailData = await ContentProcessor.generateThumbnailAsync(from: rawData)
-        default:
-            throw InboundSyncError.unsupportedKind(item.kind)
+        case .unknown(let kind):
+            throw InboundSyncError.unsupportedKind(kind)
         }
 
         let localItem = LocalClipboardItem(
             id: item.id,
-            kind: item.kind,
+            kind: itemKind,
             preview: preview,
             sourceDevice: item.deviceId.uuidString,
             timestamp: item.createdAt,
-            isFromThisDevice: item.deviceId == DeviceIdentityStore.shared.deviceId,
-            syncState: "synced",
+            isFromThisDevice: item.deviceId == deviceIdentityStore.deviceId,
+            syncState: .synced,
             contentHash: Self.stableContentHash(rawData),
             isBookmarked: false,
             rawData: rawData,
@@ -767,7 +765,7 @@ public final class SyncEngine: ObservableObject {
     }
 
     public func retryInboundItem(id: UUID) {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        guard let derivedKeys = appState.derivedKeys else { return }
         do {
             try inboundJournal.retryNow(id: id)
             Task {
@@ -790,9 +788,9 @@ public final class SyncEngine: ObservableObject {
     }
 
     public func acknowledgeInboundFailure(id: UUID) {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return }
+        guard let derivedKeys = appState.derivedKeys else { return }
         do {
-            try inboundJournal.acknowledgePermanentFailure(id: id)
+            try inboundJournal.acknowledgePermanentFailure(id: id, now: clock.now())
             Task {
                 do {
                     try await catchUpAndStoreMissedItems(
@@ -811,11 +809,11 @@ public final class SyncEngine: ObservableObject {
     private func recordInboundFailure(item: ClipboardItemRecord, error: Error) {
         let kind = (error as? InboundSyncError)?.failureKind ?? .retryable
         do {
-            try inboundJournal.markFailed(id: item.id, error: error, kind: kind)
+            try inboundJournal.markFailed(id: item.id, error: error, kind: kind, now: clock.now())
             if let entry = inboundJournal.entry(id: item.id) {
                 publishFailure(entry)
             }
-            if let derivedKeys = AppState.shared.derivedKeys {
+            if let derivedKeys = appState.derivedKeys {
                 scheduleInboundRetry(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
             }
         } catch let journalError {
@@ -867,30 +865,33 @@ public final class SyncEngine: ObservableObject {
             inboundRetryTask = nil
             return
         }
-        let delay = max(0, nextRetry.timeIntervalSinceNow)
+        let delay = max(0, nextRetry.timeIntervalSince(clock.now()))
         inboundRetryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self else { return }
+            try? await self.clock.sleep(delay)
             guard !Task.isCancelled else { return }
-            await self?.drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
+            await self.drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
             do {
-                try await self?.catchUpAndStoreMissedItems(
+                try await self.catchUpAndStoreMissedItems(
                     channelId: channelId,
                     derivedKeys: derivedKeys
                 )
             } catch {
-                self?.syncStatus = .error(error.localizedDescription)
+                self.syncStatus = .error(error.localizedDescription)
             }
         }
     }
     
     public func copyLocalToClipboard(_ item: LocalClipboardItem) {
         activeItemId = item.id
-        if item.kind == "text", let rawData = item.rawData, let str = String(data: rawData, encoding: .utf8) {
+        if item.clipboardKind == .text,
+           let rawData = item.rawData,
+           let str = String(data: rawData, encoding: .utf8) {
             clipboardMonitor.writeToClipboard(.text(str, rtfData: item.rtfData))
-        } else if item.kind == "image", let rawData = item.rawData {
+        } else if item.clipboardKind == .image, let rawData = item.rawData {
             clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
         }
-        NotificationCenter.default.post(name: NSNotification.Name("closePopover"), object: nil)
+        notificationCenter.post(name: NSNotification.Name("closePopover"), object: nil)
     }
 
     public func copySensitiveTextToClipboard(_ text: String) {
@@ -903,7 +904,7 @@ public final class SyncEngine: ObservableObject {
     /// Restores cloud items into the local SwiftData database.
     /// Used by the Settings "Restore from Cloud" button and auto-restore on empty DB.
     public func restoreFromCloud(limit: Int = 50, since: Date? = nil) async -> Int {
-        guard let derivedKeys = AppState.shared.derivedKeys else { return 0 }
+        guard let derivedKeys = appState.derivedKeys else { return 0 }
         let channelId = derivedKeys.channelId
         
         do {
@@ -917,11 +918,12 @@ public final class SyncEngine: ObservableObject {
                 let remaining = limit - allRecords.count
                 let fetchLimit = min(remaining, pageSize)
                 
-                let records = try await ClipboardRepository.shared.fetchCloudItems(
+                let records = try await clipboardRepository.fetchCloudItems(
                     channelId: channelId,
                     limit: fetchLimit,
                     beforeTimestamp: lastTimestamp,
-                    beforeId: lastId
+                    beforeId: lastId,
+                    deviceId: nil
                 )
                 
                 guard !records.isEmpty else { break }
@@ -971,11 +973,11 @@ public final class SyncEngine: ObservableObject {
         do {
             let item = try await sharedStore.ensureFullContent(id: id)
             var copied = false
-            if item.kind == "text", let rawData = item.rawData,
+            if item.kind == .text, let rawData = item.rawData,
                let string = String(data: rawData, encoding: .utf8) {
                 clipboardMonitor.writeToClipboard(.text(string, rtfData: nil))
                 copied = true
-            } else if item.kind == "image", let rawData = item.rawData {
+            } else if item.kind == .image, let rawData = item.rawData {
                 clipboardMonitor.writeToClipboard(
                     .image(
                         data: rawData,
@@ -987,7 +989,7 @@ public final class SyncEngine: ObservableObject {
             }
             if copied {
                 activeItemId = id
-                NotificationCenter.default.post(
+                notificationCenter.post(
                     name: NSNotification.Name("closePopover"),
                     object: nil
                 )
@@ -1019,8 +1021,8 @@ public final class SyncEngine: ObservableObject {
                 preview: item.preview,
                 sourceDevice: item.deviceId.uuidString,
                 timestamp: item.timestamp,
-                isFromThisDevice: item.deviceId == DeviceIdentityStore.shared.deviceId,
-                syncState: "synced",
+                isFromThisDevice: item.deviceId == deviceIdentityStore.deviceId,
+                syncState: .synced,
                 contentHash: item.rawData.flatMap(Self.stableContentHash),
                 isBookmarked: true,
                 rawData: item.rawData,
@@ -1057,13 +1059,31 @@ public final class SyncEngine: ObservableObject {
         try context.save()
     }
 
+    @discardableResult
+    private func applyTransition(
+        _ transition: OutboundSyncTransition,
+        to item: LocalClipboardItem
+    ) -> Bool {
+        do {
+            try item.transitionSyncState(transition, now: clock.now())
+            return true
+        } catch {
+            AppLogger.shared.error(
+                "Illegal outbound state transition",
+                category: .sync,
+                error: error
+            )
+            syncStatus = .error(error.localizedDescription)
+            return false
+        }
+    }
+
     private func saveCursor(for item: ClipboardItemRecord) {
-        if let current = SyncCursorStore.shared.load(channelId: item.channelId),
+        if let current = cursorStore.load(channelId: item.channelId),
            !CatchUpManager.isNewer(timestamp: item.createdAt, id: item.id, than: current) {
             return
         }
-        Preferences.shared.lastSeenItemId = item.id.uuidString
-        SyncCursorStore.shared.save(
+        cursorStore.save(
             SyncCursor(channelId: item.channelId, createdAt: item.createdAt, id: item.id)
         )
     }
@@ -1120,34 +1140,6 @@ enum OutboundQueueError: LocalizedError {
         case .persistenceFailed:
             return "ClipSync could not durably save the outbound upload state."
         }
-    }
-}
-
-enum OutboundQueuePolicy {
-    static func recoveredState(from state: String) -> String? {
-        switch state {
-        case "syncing", SyncEngine.OutboundState.uploading.rawValue:
-            return SyncEngine.OutboundState.pending.rawValue
-        case "failed":
-            return SyncEngine.OutboundState.terminalFailure.rawValue
-        default:
-            return nil
-        }
-    }
-
-    static func isEligible(
-        state: String,
-        nextRetryAt: Date?,
-        requestedAutomatically: Bool,
-        autoSyncEnabled: Bool,
-        now: Date
-    ) -> Bool {
-        guard !requestedAutomatically || autoSyncEnabled else { return false }
-        if state == SyncEngine.OutboundState.pending.rawValue { return true }
-        if state == SyncEngine.OutboundState.retryWaiting.rawValue {
-            return nextRetryAt == nil || nextRetryAt! <= now
-        }
-        return false
     }
 }
 

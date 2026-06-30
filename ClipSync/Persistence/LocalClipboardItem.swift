@@ -76,14 +76,14 @@ public enum ClipSyncSchemaV2: VersionedSchema {
     @Model
     public final class LocalClipboardItem {
         @Attribute(.unique) public var id: UUID
-        public var kind: String
+        public private(set) var kind: String
         public var preview: String
 
         public var sourceDevice: String
         public var timestamp: Date
         public var isFromThisDevice: Bool
 
-        public var syncState: String
+        public private(set) var syncState: String
         public var syncError: String?
         public var syncedAt: Date?
         public var contentHash: String?
@@ -106,12 +106,12 @@ public enum ClipSyncSchemaV2: VersionedSchema {
 
         public init(
             id: UUID = UUID(),
-            kind: String,
+            kind: ClipboardItemKind,
             preview: String,
             sourceDevice: String,
             timestamp: Date = Date(),
             isFromThisDevice: Bool,
-            syncState: String = "local",
+            syncState: OutboundSyncState = .local,
             syncError: String? = nil,
             syncedAt: Date? = nil,
             contentHash: String? = nil,
@@ -130,12 +130,12 @@ public enum ClipSyncSchemaV2: VersionedSchema {
             mimeType: String? = nil
         ) {
             self.id = id
-            self.kind = kind
+            self.kind = kind.persistedValue
             self.preview = preview
             self.sourceDevice = sourceDevice
             self.timestamp = timestamp
             self.isFromThisDevice = isFromThisDevice
-            self.syncState = syncState
+            self.syncState = syncState.persistedValue
             self.syncError = syncError
             self.syncedAt = syncedAt
             self.contentHash = contentHash
@@ -157,3 +157,75 @@ public enum ClipSyncSchemaV2: VersionedSchema {
 }
 
 public typealias LocalClipboardItem = ClipSyncSchemaV2.LocalClipboardItem
+
+extension ClipSyncSchemaV2.LocalClipboardItem {
+    public var clipboardKind: ClipboardItemKind {
+        ClipboardItemKind(persistedValue: kind)
+    }
+
+    public var outboundState: OutboundSyncState {
+        OutboundSyncState(persistedValue: syncState)
+    }
+
+    public func transitionSyncState(
+        _ transition: OutboundSyncTransition,
+        now: Date = Date()
+    ) throws {
+        let current = outboundState
+        guard let next = OutboundQueueStateMachine.nextState(from: current, via: transition) else {
+            throw OutboundSyncTransitionError.illegalTransition(
+                from: current,
+                event: transition.name
+            )
+        }
+
+        syncState = next.persistedValue
+
+        switch transition {
+        case .cancel:
+            syncError = nil
+            syncNextRetryAt = nil
+            syncAttemptCount = 0
+            syncRequestedAutomatically = false
+            syncedAt = nil
+        case .queueManual:
+            syncError = nil
+            syncNextRetryAt = nil
+            syncAttemptCount = 0
+            syncRequestedAutomatically = false
+        case .queueAutomatic:
+            syncError = nil
+            syncNextRetryAt = nil
+            syncAttemptCount = 0
+            syncRequestedAutomatically = true
+        case .beginUpload:
+            syncAttemptCount += 1
+            syncNextRetryAt = nil
+            syncError = nil
+        case .uploadSucceeded:
+            syncError = nil
+            syncNextRetryAt = nil
+            syncedAt = now
+        case .scheduleRetry(let message, let retryAt):
+            syncAttemptCount = max(1, syncAttemptCount)
+            syncError = message
+            syncNextRetryAt = retryAt
+        case .failTerminal(let message):
+            syncError = message
+            syncNextRetryAt = nil
+        }
+
+        syncUpdatedAt = now
+    }
+
+    @discardableResult
+    public func recoverInterruptedSyncIfNeeded(now: Date = Date()) -> Bool {
+        guard let recovered = OutboundQueueStateMachine.recoveredState(from: outboundState) else {
+            return false
+        }
+        syncState = recovered.persistedValue
+        syncNextRetryAt = nil
+        syncUpdatedAt = now
+        return true
+    }
+}

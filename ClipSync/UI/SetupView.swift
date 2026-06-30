@@ -18,40 +18,33 @@ public struct SetupView: View {
     public var body: some View {
         let secretAssessment = ChannelSecretPolicy.assess(clipboardSecret)
 
-        VStack(spacing: 20) {
-            Image(systemName: "arrow.triangle.2.circlepath.doc.on.clipboard")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 60, height: 60)
-                .foregroundColor(.blue)
-                .accessibilityHidden(true)
-            
-            Text("Welcome to ClipSync")
-                .font(.title2)
-                .fontWeight(.bold)
-            
-            Text("Enter your Supabase credentials to connect.")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-            
-            VStack(alignment: .leading, spacing: 12) {
-                TextField("Supabase Project URL", text: $projectURL)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                
-                SecureField("Anon/Publishable Key", text: $publishableKey)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                
-                VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 20) {
+            SettingsSection(
+                "Connect to Supabase",
+                detail: "Use a dedicated project and the same E2E secret on every device in this clipboard."
+            ) {
+                LabeledContent("Project URL") {
+                    TextField("https://project.supabase.co", text: $projectURL)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 320)
+                }
+
+                LabeledContent("Publishable key") {
+                    SecureField("Anon or publishable key", text: $publishableKey)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 320)
+                }
+
+                LabeledContent("E2E secret") {
                     HStack(spacing: 6) {
                         Group {
                             if revealSecret {
-                                TextField("E2E Encryption Secret", text: $clipboardSecret)
+                                TextField("E2E encryption secret", text: $clipboardSecret)
                             } else {
-                                SecureField("E2E Encryption Secret", text: $clipboardSecret)
+                                SecureField("E2E encryption secret", text: $clipboardSecret)
                             }
                         }
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .textFieldStyle(.roundedBorder)
 
                         Button(action: { revealSecret.toggle() }) {
                             Image(systemName: revealSecret ? "eye.slash" : "eye")
@@ -68,37 +61,33 @@ public struct SetupView: View {
                         .help("Copy secret")
                         .accessibilityLabel("Copy E2E secret")
                         .accessibilityHint("Copies the secret so it can be entered on another device")
-                    }
 
-                    HStack {
-                        Text(secretAssessment.message)
-                            .font(.caption)
-                            .foregroundColor(secretAssessmentColor(secretAssessment))
-                        Spacer()
-                        Button("Generate") {
-                            generateSecret()
-                        }
-                        .buttonStyle(.link)
+                        Button("Generate", action: generateSecret)
                     }
+                    .frame(minWidth: 320)
                 }
 
-                TextField("This device's name", text: $deviceName)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-            }
-            .padding(.top, 10)
-            
-            if let error = errorMessage {
-                Text(error)
-                    .foregroundColor(.red)
+                Text(secretAssessment.message)
                     .font(.caption)
-                    .multilineTextAlignment(.center)
+                    .foregroundColor(secretAssessmentColor(secretAssessment))
+
+                LabeledContent("Device name") {
+                    TextField("This Mac's published name", text: $deviceName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 320)
+                }
             }
-            
+
+            if let error = errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .font(.caption)
+                    .textSelection(.enabled)
+            }
+
             Button(action: connect) {
                 if isConnecting {
-                    ProgressView()
-                        .progressViewStyle(CircularProgressViewStyle())
-                        .scaleEffect(0.8)
+                    ProgressView().controlSize(.small)
                 } else {
                     Text("Connect & Validate")
                 }
@@ -111,10 +100,7 @@ public struct SetupView: View {
                     || deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || isConnecting
             )
-            .padding(.top, 10)
         }
-        .padding(30)
-        .frame(width: 350)
         .task {
             if clipboardSecret.isEmpty {
                 generateSecret()

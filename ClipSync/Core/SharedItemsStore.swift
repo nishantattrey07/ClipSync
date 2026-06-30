@@ -77,7 +77,7 @@ public final class SharedItemsStore: ObservableObject {
 
     private let repository: any ClipboardRepositoryProtocol
     private var keys: DerivedKeys?
-    private var cursor: (timestamp: Date, id: UUID)?
+    private var cursor: (timestampMicroseconds: Int64, id: UUID)?
     private let pageSize = 50
     private var queryGeneration: UInt64 = 0
     private var loadingGeneration: UInt64?
@@ -141,7 +141,7 @@ public final class SharedItemsStore: ObservableObject {
         generation: UInt64,
         channelId: String,
         deviceFilter: UUID?,
-        cursor requestCursor: (timestamp: Date, id: UUID)?
+        cursor requestCursor: (timestampMicroseconds: Int64, id: UUID)?
     ) async {
         guard generation == queryGeneration else { return }
         loadingGeneration = generation
@@ -157,7 +157,7 @@ public final class SharedItemsStore: ObservableObject {
             let records = try await repository.fetchCloudItems(
                 channelId: channelId,
                 limit: pageSize,
-                beforeTimestamp: requestCursor?.timestamp,
+                beforeTimestampMicroseconds: requestCursor?.timestampMicroseconds,
                 beforeId: requestCursor?.id,
                 deviceId: deviceFilter
             )
@@ -169,7 +169,7 @@ public final class SharedItemsStore: ObservableObject {
                 merge(decode(record, using: currentKeys))
             }
             if let oldest = records.last {
-                cursor = (oldest.createdAt, oldest.id)
+                cursor = (ServerDate.microseconds(since1970: oldest.createdAt), oldest.id)
             }
             hasMore = records.count == pageSize
             errorMessage = nil

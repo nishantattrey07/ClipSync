@@ -1,31 +1,31 @@
-//
-//  ContentView.swift
-//  ClipSync
-//
-//  Created by Nishant Attrey on 27/05/26.
-//
-
 import SwiftUI
-import SwiftData
 
-enum AppTab: String, CaseIterable {
-    case home = "Home"
-    case instructions = "Instructions"
-    case settings = "Settings"
-    
-    var iconName: String {
+enum SettingsDestination: String, CaseIterable, Identifiable {
+    case general
+    case devices
+    case connection
+    case data
+    case help
+
+    var id: Self { self }
+
+    var title: String {
         switch self {
-        case .home: return "house.fill"
-        case .instructions: return "info.circle.fill"
-        case .settings: return "gearshape.fill"
+        case .general: "General"
+        case .devices: "Devices"
+        case .connection: "Connection"
+        case .data: "Data"
+        case .help: "Help & Setup"
         }
     }
 
-    var shortcut: KeyEquivalent {
+    var icon: String {
         switch self {
-        case .home: return "1"
-        case .instructions: return "2"
-        case .settings: return "3"
+        case .general: "gearshape"
+        case .devices: "laptopcomputer.and.iphone"
+        case .connection: "network"
+        case .data: "externaldrive"
+        case .help: "questionmark.circle"
         }
     }
 }
@@ -33,122 +33,119 @@ enum AppTab: String, CaseIterable {
 struct ContentView: View {
     @ObservedObject private var appState = AppState.shared
     @ObservedObject var syncEngine: SyncEngine
-    @Environment(\.openWindow) private var openWindow
-    
-    @State private var selectedTab: AppTab = .home
-    
+    @State private var selection: SettingsDestination? = .general
+
+    private var connectionPresentation: ConnectionPresentation {
+        .resolve(
+            configuration: appState.state,
+            realtime: syncEngine.realtimeState,
+            sync: syncEngine.syncStatus
+        )
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            // Sidebar
-            VStack(alignment: .leading, spacing: 16) {
-                // Header
-                HStack {
-                    Image(systemName: "doc.on.clipboard.fill")
-                        .foregroundColor(.accentColor)
-                        .font(.title2)
-                    Text("ClipSync")
-                        .font(.headline)
-                        .fontWeight(.bold)
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                List(SettingsDestination.allCases, selection: $selection) { destination in
+                    Label(destination.title, systemImage: destination.icon)
+                        .tag(destination)
+                        .accessibilityHint("Open \(destination.title) settings")
                 }
-                .padding(.bottom, 8)
-                
-                // Tabs
-                ForEach(AppTab.allCases, id: \.self) { tab in
-                    Button(action: {
-                        selectedTab = tab
-                    }) {
-                        HStack(spacing: 12) {
-                            Image(systemName: tab.iconName)
-                                .frame(width: 20)
-                            Text(tab.rawValue)
-                                .font(.system(size: 14, weight: .medium))
-                            Spacer()
+                .listStyle(.sidebar)
+
+                Divider()
+
+                Button {
+                    selection = .connection
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(connectionColor)
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(connectionPresentation.title)
+                                .font(.caption)
+                                .lineLimit(1)
+                            Text(connectionFooterDetail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 12)
-                        .background(selectedTab == tab ? Color.accentColor.opacity(0.15) : Color.clear)
-                        .foregroundColor(selectedTab == tab ? .accentColor : .primary)
-                        .cornerRadius(8)
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                    .keyboardShortcut(tab.shortcut, modifiers: .command)
-                    .accessibilityLabel(tab.rawValue)
-                    .accessibilityHint("Open the \(tab.rawValue) section")
-                }
-                
-                Spacer()
-                
-                // Quit button
-                Button(action: {
-                    NSApplication.shared.terminate(nil)
-                }) {
-                    HStack {
-                        Image(systemName: "power")
-                        Text("Quit")
-                    }
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("q", modifiers: .command)
-                .accessibilityLabel("Quit ClipSync")
-                .padding(.bottom, 8)
+                .padding(12)
+                .accessibilityLabel(
+                    "Connection status: \(connectionPresentation.title). \(connectionPresentation.detail)"
+                )
             }
-            .padding()
-            .frame(width: 220)
-            .background(Color(nsColor: .windowBackgroundColor).darker(by: 0.05)) // Subtle darker sidebar
-            Divider()
-            
-            // Main Content Area
-            VStack(spacing: 0) {
-                switch selectedTab {
-                case .home:
-                    if appState.state == .unconfigured {
-                        SetupView(appState: appState)
-                    } else {
-                        VStack(spacing: 0) {
-                            StatusIndicator(syncEngine: syncEngine, appState: appState)
-                                .frame(maxWidth: 800)
-                            Divider()
-                            PopoverContentView(syncEngine: syncEngine)
-                                .frame(maxWidth: 800)
-                        }
-                        .padding(.top, 24) // Breathing room from the title bar
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    }
-                case .instructions:
-                    InstructionsView()
-                case .settings:
-                    SettingsView(syncEngine: syncEngine)
-                        .environmentObject(appState)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 250)
+        } detail: {
+            detailView
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 700, minHeight: 500)
-        .onAppear {
-            if appState.state == .unconfigured {
-                selectedTab = .instructions
-            } else if case .error = appState.state {
-                selectedTab = .settings
+        .frame(minWidth: 760, minHeight: 560)
+        .onAppear(perform: selectInitialDestination)
+        .onChange(of: appState.state) { _, newState in
+            switch newState {
+            case .unconfigured, .error:
+                selection = .connection
+            case .configured, .connecting:
+                break
             }
         }
     }
-}
 
-extension Color {
-    func darker(by percentage: Double = 0.1) -> Color {
-        guard let nsColor = NSColor(self).usingColorSpace(.deviceRGB) else { return self }
-        return Color(nsColor: NSColor(
-            red: max(nsColor.redComponent - percentage, 0),
-            green: max(nsColor.greenComponent - percentage, 0),
-            blue: max(nsColor.blueComponent - percentage, 0),
-            alpha: nsColor.alphaComponent
-        ))
+    @ViewBuilder
+    private var detailView: some View {
+        switch selection ?? .general {
+        case .general:
+            GeneralSettingsView(syncEngine: syncEngine)
+        case .devices:
+            DeviceSettingsView()
+        case .connection:
+            ConnectionSettingsView(syncEngine: syncEngine)
+                .environmentObject(appState)
+        case .data:
+            DataSettingsView(syncEngine: syncEngine)
+        case .help:
+            InstructionsView()
+        }
+    }
+
+    private var connectionColor: Color {
+        switch connectionPresentation {
+        case .live: .green
+        case .connecting, .validating: .blue
+        case .reconnecting, .degraded: .orange
+        case .notConfigured: .secondary
+        case .actionRequired, .configurationError: .red
+        }
+    }
+
+    private var connectionFooterDetail: String {
+        switch connectionPresentation {
+        case .live: "Realtime active"
+        case .degraded: "Open for details"
+        case .reconnecting(let attempt): "Attempt \(attempt)"
+        case .notConfigured: "Setup required"
+        case .validating: "Validating"
+        case .connecting: "Starting Realtime"
+        case .actionRequired, .configurationError: "Action required"
+        }
+    }
+
+    private func selectInitialDestination() {
+        switch appState.state {
+        case .unconfigured, .error:
+            selection = .connection
+        case .configured, .connecting:
+            selection = .general
+        }
     }
 }
 

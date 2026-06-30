@@ -5,7 +5,7 @@ protocol ClipboardRepositoryProtocol: AnyObject {
     func fetchCloudItems(
         channelId: String,
         limit: Int,
-        beforeTimestamp: Date?,
+        beforeTimestampMicroseconds: Int64?,
         beforeId: UUID?,
         deviceId: UUID?
     ) async throws -> [ClipboardItemRecord]
@@ -134,7 +134,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
     public func fetchCloudItems(
         channelId: String,
         limit: Int = 50,
-        beforeTimestamp: Date? = nil,
+        beforeTimestampMicroseconds: Int64? = nil,
         beforeId: UUID? = nil,
         deviceId: UUID? = nil
     ) async throws -> [ClipboardItemRecord] {
@@ -151,7 +151,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
             params: Params(
                 p_channel_id: channelId,
                 p_limit: limit,
-                p_before_timestamp: beforeTimestamp.map(ServerDate.encode),
+                p_before_timestamp: beforeTimestampMicroseconds.map(ServerDate.encode),
                 p_before_id: beforeId,
                 p_device_id: deviceId
             )
@@ -162,7 +162,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
     public func fetchCloudItemsAfter(
         channelId: String,
         limit: Int = 50,
-        afterTimestamp: Date? = nil,
+        afterTimestampMicroseconds: Int64? = nil,
         afterId: UUID? = nil
     ) async throws -> [ClipboardItemRecord] {
         struct Params: Encodable {
@@ -177,7 +177,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
             params: Params(
                 p_channel_id: channelId,
                 p_limit: limit,
-                p_after_timestamp: afterTimestamp.map(ServerDate.encode),
+                p_after_timestamp: afterTimestampMicroseconds.map(ServerDate.encode),
                 p_after_id: afterId
             )
         ).execute()
@@ -323,7 +323,10 @@ public struct ClipboardItemRecord: Codable {
 
 enum ServerDate {
     static func encode(_ date: Date) -> String {
-        let totalMicroseconds = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        encode(microseconds(since1970: date))
+    }
+
+    static func encode(_ totalMicroseconds: Int64) -> String {
         let seconds = totalMicroseconds / 1_000_000
         let microseconds = abs(totalMicroseconds % 1_000_000)
         let formatter = DateFormatter()
@@ -332,6 +335,14 @@ enum ServerDate {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         return "\(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))).\(String(format: "%06lld", microseconds))Z"
+    }
+
+    static func microseconds(since1970 date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+    }
+
+    static func date(fromMicroseconds value: Int64) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(value) / 1_000_000)
     }
 
     static func decode<Key: CodingKey>(

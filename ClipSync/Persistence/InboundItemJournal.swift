@@ -199,7 +199,9 @@ final class InboundItemJournal {
         _ lhs: ClipboardItemRecord,
         _ rhs: ClipboardItemRecord
     ) -> Bool {
-        if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+        let lhsMicroseconds = ServerDate.microseconds(since1970: lhs.createdAt)
+        let rhsMicroseconds = ServerDate.microseconds(since1970: rhs.createdAt)
+        if lhsMicroseconds != rhsMicroseconds { return lhsMicroseconds < rhsMicroseconds }
         return lhs.id.uuidString < rhs.id.uuidString
     }
 }

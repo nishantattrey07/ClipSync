@@ -87,6 +87,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+
+#if DEBUG
+        if CommandLine.arguments.contains("--open-settings") {
+            DispatchQueue.main.async { [weak self] in self?.openSettings() }
+        }
+#endif
     }
     
     func setPopoverContent(syncEngine: SyncEngine, appState: AppState) {
@@ -129,7 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     func showContextMenu() {
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Settings & Instructions", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "ClipSync Settings…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         let clearItem = NSMenuItem(
             title: "Clear Unbookmarked History",
@@ -155,7 +161,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 .modelContainer(container)
             
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+                contentRect: NSRect(x: 0, y: 0, width: 920, height: 650),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false

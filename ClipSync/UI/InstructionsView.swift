@@ -1,6 +1,9 @@
+import AppKit
 import SwiftUI
 
 public struct InstructionsView: View {
+    @State private var showsSQL = false
+
     private var setupSQL: String {
         guard let url = Bundle.main.url(forResource: "database_setup", withExtension: "sql"),
               let sql = try? String(contentsOf: url, encoding: .utf8) else {
@@ -10,103 +13,103 @@ public struct InstructionsView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("How to Set Up ClipSync")
-                    .font(.title)
-                    .fontWeight(.bold)
-
-                Text("ClipSync uses Supabase as a real-time, end-to-end encrypted clipboard backend.")
-                    .foregroundColor(.secondary)
-
-                StepView(
+        SettingsPage(
+            "Help & Setup",
+            subtitle: "Set up a dedicated Supabase project or revisit the connection requirements."
+        ) {
+            SettingsSection("Setup") {
+                SetupStep(
                     number: 1,
-                    title: "Create a Supabase Project",
-                    description: "Create a new project at supabase.com and wait for the database to finish provisioning."
+                    title: "Create a Supabase project",
+                    detail: "Create a dedicated project and wait for database provisioning to finish."
                 )
-
-                StepView(
+                SetupStep(
                     number: 2,
-                    title: "Run the Setup SQL",
-                    description: "Quit old ClipSync clients, empty the clipboard-images bucket if this is an upgrade, then run this complete script in Supabase SQL Editor. It intentionally resets the incompatible cloud schema.",
-                    code: setupSQL
+                    title: "Run the setup SQL",
+                    detail: "Quit older clients and run the bundled script in Supabase SQL Editor. The script resets incompatible cloud schemas."
                 )
-
-                StepView(
+                SetupStep(
                     number: 3,
-                    title: "Get your API Keys",
-                    description: "Copy the project API URL and the anon/publishable key from Supabase Project Settings."
+                    title: "Collect the project credentials",
+                    detail: "Copy the project URL and anon or publishable key from Supabase Project Settings."
                 )
-
-                StepView(
+                SetupStep(
                     number: 4,
-                    title: "Choose an E2E Secret",
-                    description: "Use the same strong secret on every device that should share this clipboard. Profiles, text, thumbnails, and images are encrypted before upload."
+                    title: "Connect every trusted device",
+                    detail: "Enter the same generated E2E secret on each device that should share this clipboard."
                 )
-
-                Text("Enter those values on Home, choose this device's published name, and connect.")
-                    .font(.headline)
-                    .padding(.top)
-            }
-            .padding(24)
-        }
-    }
-}
-
-struct StepView: View {
-    let number: Int
-    let title: String
-    let description: String
-    var code: String? = nil
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 32, height: 32)
-                Text("\(number)")
-                    .font(.headline)
-                    .foregroundColor(.white)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(title)
-                    .font(.headline)
+            Divider()
 
-                Text(description)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            SettingsSection(
+                "Database Script",
+                detail: "The bundled script is the canonical ClipSync database contract."
+            ) {
+                HStack {
+                    Button {
+                        copySQL()
+                    } label: {
+                        Label("Copy Setup SQL", systemImage: "doc.on.doc")
+                    }
 
-                if let code {
-                    ZStack(alignment: .topTrailing) {
-                        ScrollView(.horizontal) {
-                            Text(code)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .padding()
+                    Button(showsSQL ? "Hide SQL" : "View SQL") {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            showsSQL.toggle()
                         }
-                        .frame(maxWidth: .infinity, minHeight: 180, maxHeight: 320)
-                        .background(Color.black.opacity(0.1))
-                        .cornerRadius(8)
+                    }
+                }
 
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(code, forType: .string)
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 14))
-                                .padding(8)
-                                .background(Color(nsColor: .windowBackgroundColor))
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Copy setup SQL")
-                        .padding(8)
+                if showsSQL {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(setupSQL)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .frame(height: 260)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                     }
                 }
             }
         }
+    }
+
+    private func copySQL() {
+        AppDependencies.shared.syncEngine.copySensitiveTextToClipboard(setupSQL)
+    }
+}
+
+private struct SetupStep: View {
+    let number: Int
+    let title: String
+    let detail: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.medium)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Step \(number), \(title). \(detail)")
     }
 }

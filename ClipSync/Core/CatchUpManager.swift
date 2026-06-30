@@ -15,7 +15,7 @@ public final class CatchUpManager {
         let records = try await ClipboardRepository.shared.fetchCloudItemsAfter(
             channelId: channelId,
             limit: Self.pageSize,
-            afterTimestamp: cursor?.createdAt,
+            afterTimestampMicroseconds: cursor?.createdAtMicroseconds,
             afterId: cursor?.id
         )
         guard records.allSatisfy({ $0.channelId == channelId }) else {
@@ -34,16 +34,20 @@ public final class CatchUpManager {
     }
 
     static func isNewer(timestamp: Date, id: UUID, than cursor: SyncCursor) -> Bool {
-        timestamp > cursor.createdAt
-            || (timestamp == cursor.createdAt && id.uuidString > cursor.id.uuidString)
+        let timestampMicroseconds = ServerDate.microseconds(since1970: timestamp)
+        return timestampMicroseconds > cursor.createdAtMicroseconds
+            || (timestampMicroseconds == cursor.createdAtMicroseconds
+                && id.uuidString > cursor.id.uuidString)
     }
 
     private static func isOrderedBefore(
         _ lhs: ClipboardItemRecord,
         _ rhs: ClipboardItemRecord
     ) -> Bool {
-        lhs.createdAt < rhs.createdAt
-            || (lhs.createdAt == rhs.createdAt && lhs.id.uuidString < rhs.id.uuidString)
+        let lhsMicroseconds = ServerDate.microseconds(since1970: lhs.createdAt)
+        let rhsMicroseconds = ServerDate.microseconds(since1970: rhs.createdAt)
+        return lhsMicroseconds < rhsMicroseconds
+            || (lhsMicroseconds == rhsMicroseconds && lhs.id.uuidString < rhs.id.uuidString)
     }
 }
 

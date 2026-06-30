@@ -41,6 +41,7 @@ public final class SyncEngine: ObservableObject {
     private var debounceTask: Task<Void, Never>?
     private var inboundRetryTask: Task<Void, Never>?
     private var isDrainingRealtimeJournal = false
+    private var lastCatchUpError: String?
     
     private var isRunning = false
     
@@ -177,6 +178,18 @@ public final class SyncEngine: ObservableObject {
     }
     
     private func catchUpAndStoreMissedItems(channelId: String, derivedKeys: DerivedKeys) async throws {
+        do {
+            try await runCatchUp(channelId: channelId, derivedKeys: derivedKeys)
+            clearResolvedCatchUpError()
+        } catch {
+            let message = error.localizedDescription
+            lastCatchUpError = message
+            syncStatus = .error(message)
+            throw error
+        }
+    }
+
+    private func runCatchUp(channelId: String, derivedKeys: DerivedKeys) async throws {
         var cursor = cursorStore.load(channelId: channelId)
         var processedCount = 0
 
@@ -233,6 +246,15 @@ public final class SyncEngine: ObservableObject {
             "Catch-up durably processed \(processedCount) items",
             category: .sync
         )
+    }
+
+    private func clearResolvedCatchUpError() {
+        guard let lastCatchUpError else { return }
+        if case .error(let currentMessage) = syncStatus,
+           currentMessage == lastCatchUpError {
+            syncStatus = .idle
+        }
+        self.lastCatchUpError = nil
     }
     
     private func processOutbound(_ content: ClipboardContent) async {
@@ -909,7 +931,7 @@ public final class SyncEngine: ObservableObject {
         
         do {
             var allRecords: [ClipboardItemRecord] = []
-            var lastTimestamp: Date? = nil
+            var lastTimestampMicroseconds: Int64? = nil
             var lastId: UUID? = nil
             let pageSize = min(limit, 50)
             
@@ -921,7 +943,7 @@ public final class SyncEngine: ObservableObject {
                 let records = try await clipboardRepository.fetchCloudItems(
                     channelId: channelId,
                     limit: fetchLimit,
-                    beforeTimestamp: lastTimestamp,
+                    beforeTimestampMicroseconds: lastTimestampMicroseconds,
                     beforeId: lastId,
                     deviceId: nil
                 )
@@ -940,7 +962,9 @@ public final class SyncEngine: ObservableObject {
                 }
                 
                 // Move pagination cursor to the oldest item in this page
-                lastTimestamp = records.last?.createdAt
+                lastTimestampMicroseconds = records.last.map {
+                    ServerDate.microseconds(since1970: $0.createdAt)
+                }
                 lastId = records.last?.id
                 
                 // If we got fewer than requested, there are no more items

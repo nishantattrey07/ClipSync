@@ -19,6 +19,11 @@ private struct SharedDayGroup: Identifiable {
     let items: [SharedClipboardItem]
 }
 
+private struct LocalAvailabilityFingerprint: Hashable {
+    let id: UUID
+    let bookmarked: Bool
+}
+
 private enum ClipboardDateFormatting {
     static func sectionTitle(_ date: Date) -> String {
         let calendar = Calendar.current
@@ -45,6 +50,7 @@ public struct PopoverContentView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var selectedTab: PopoverTab = .local
     @State private var searchText: String = ""
+    @StateObject private var localAvailability = SharedLocalAvailabilityIndex()
     
     @Query(sort: \LocalClipboardItem.timestamp, order: .reverse)
     private var localItems: [LocalClipboardItem]
@@ -59,6 +65,8 @@ public struct PopoverContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel("Clipboard section")
+                .accessibilityHint("Choose Local, Shared, or Bookmarks")
                 .padding(.horizontal, 12)
                 
                 Spacer()
@@ -73,12 +81,15 @@ public struct PopoverContentView: View {
                     TextField("Search clipboard...", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
+                        .accessibilityLabel("Search clipboard")
                     if !searchText.isEmpty {
                         Button(action: { searchText = "" }) {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .help("Clear search")
+                        .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -135,6 +146,13 @@ public struct PopoverContentView: View {
                 .padding(.horizontal, 8)
             }
         }
+        .task(id: localAvailabilityFingerprint) {
+            localAvailability.rebuild(from: localItems)
+        }
+    }
+
+    private var localAvailabilityFingerprint: [LocalAvailabilityFingerprint] {
+        localItems.map { LocalAvailabilityFingerprint(id: $0.id, bookmarked: $0.isBookmarked) }
     }
     
     private func filteredItems(_ items: [LocalClipboardItem]) -> [LocalClipboardItem] {
@@ -222,28 +240,47 @@ public struct PopoverContentView: View {
                 }
             }
         case .configured:
-            if !appState.isConnected {
-                // Configured but lost connection
-                VStack(spacing: 12) {
-                    Spacer().frame(height: 40)
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 36))
-                        .foregroundColor(.orange)
-                    Text("Disconnected")
-                        .font(.headline)
-                    Text("Lost connection to server.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Button("Retry") {
-                        AppDependencies.shared.syncEngine.stop()
-                        AppDependencies.shared.syncEngine.syncStatus = .idle
-                        appState.checkConfiguration()
+            let presentation = ConnectionPresentation.resolve(
+                configuration: appState.state,
+                realtime: syncEngine.realtimeState,
+                sync: syncEngine.syncStatus
+            )
+            VStack(spacing: 6) {
+                if !presentation.isLive {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundColor(.orange)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(presentation.title)
+                                .font(.caption)
+                                .fontWeight(.medium)
+                            Text(presentation.detail)
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        if presentation.showsRetry {
+                            Button("Retry") {
+                                syncEngine.stop()
+                                syncEngine.syncStatus = .idle
+                                appState.checkConfiguration()
+                            }
+                            .controlSize(.mini)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1))
+                    .cornerRadius(6)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("\(presentation.title). \(presentation.detail)")
                 }
-            } else {
-                CloudSharedTabView(syncEngine: syncEngine, searchText: $searchText)
+                CloudSharedTabView(
+                    syncEngine: syncEngine,
+                    searchText: $searchText,
+                    localAvailability: localAvailability
+                )
             }
         }
     }
@@ -255,6 +292,7 @@ struct PopoverRowView: View {
     @ObservedObject var syncEngine: SyncEngine
     @Environment(\.modelContext) private var modelContext
     @State private var isHoveringImage = false
+    @State private var showDeleteConfirmation = false
     
     // Cached computed values — populated once in .task instead of every render
     @State private var cachedFullText: String = ""
@@ -342,6 +380,10 @@ struct PopoverRowView: View {
     }
     
     var body: some View {
+        rowWithLifecycle
+    }
+
+    private var rowContent: some View {
         HStack(alignment: .top, spacing: 12) {
             // Only show image if present, use thumbnail if available
             if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
@@ -424,16 +466,20 @@ struct PopoverRowView: View {
                                 .foregroundColor(item.isBookmarked ? .yellow : .secondary)
                         }
                         .buttonStyle(.plain)
+                        .help(item.isBookmarked ? "Remove bookmark" : "Add bookmark")
+                        .accessibilityLabel(item.isBookmarked ? "Remove bookmark" : "Add bookmark")
                         
                         // Sync Button
                         if item.syncState == "synced" {
                             Image(systemName: "cloud.fill")
                                 .foregroundColor(.green)
                                 .font(.system(size: 11))
+                                .accessibilityLabel("Synced to cloud")
                         } else if item.syncState == SyncEngine.OutboundState.uploading.rawValue {
                             ProgressView()
                                 .controlSize(.mini)
                                 .help("Uploading")
+                                .accessibilityLabel("Uploading to cloud")
                         } else if item.syncState == SyncEngine.OutboundState.retryWaiting.rawValue {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
@@ -443,6 +489,8 @@ struct PopoverRowView: View {
                             }
                             .buttonStyle(.plain)
                             .help(item.syncError ?? "Waiting to retry")
+                            .accessibilityLabel("Retry cloud upload")
+                            .accessibilityHint(item.syncError ?? "The upload is waiting to retry")
                         } else if item.syncState == SyncEngine.OutboundState.terminalFailure.rawValue
                                     || item.syncState == "failed" {
                             Button(action: {
@@ -453,6 +501,8 @@ struct PopoverRowView: View {
                             }
                             .buttonStyle(.plain)
                             .help(item.syncError ?? "Upload failed. Click to retry.")
+                            .accessibilityLabel("Retry failed cloud upload")
+                            .accessibilityHint(item.syncError ?? "Upload failed")
                         } else if item.syncState == SyncEngine.OutboundState.pending.rawValue {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
@@ -462,6 +512,7 @@ struct PopoverRowView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Queued for upload")
+                            .accessibilityLabel("Upload queued item now")
                         } else {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
@@ -470,21 +521,13 @@ struct PopoverRowView: View {
                                     .foregroundColor(.blue)
                             }
                             .buttonStyle(.plain)
+                            .help("Upload to cloud")
+                            .accessibilityLabel("Upload to cloud")
                         }
                         
                         // Delete Button
-                        Button(action: {
-                            syncEngine.cancelSync(itemId: item.id)
-                            let itemId = item.id
-                            // Re-fetch safely before delete
-                            if let freshItem = try? modelContext.fetch(FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })).first {
-                                modelContext.delete(freshItem)
-                                do {
-                                    try modelContext.save()
-                                } catch {
-                                    AppLogger.shared.error("Failed to delete clipboard item", category: .database, error: error)
-                                }
-                            }
+                        Button(role: .destructive, action: {
+                            showDeleteConfirmation = true
                         }) {
                             Image(systemName: "trash")
                                 .foregroundColor(.red)
@@ -492,12 +535,19 @@ struct PopoverRowView: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.leading, 4)
+                        .help("Delete from local history")
+                        .accessibilityLabel("Delete clipboard item")
+                        .accessibilityHint("Requires confirmation")
                     }
                     // Block parent .onTapGesture from firing when tapping buttons
                     .onTapGesture {}
                 }
             }
         }
+    }
+
+    private var styledRow: some View {
+        rowContent
         .padding(8)
         .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
         .cornerRadius(8)
@@ -510,16 +560,68 @@ struct PopoverRowView: View {
                     lineWidth: syncEngine.activeItemId == item.id ? 1.5 : 1
                 )
         }
+    }
+
+    private var interactiveRow: some View {
+        styledRow
         .contentShape(Rectangle())
+        .focusable()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(item.kind == "image" ? "Copied image" : item.preview)
+        .accessibilityHint("Press Return to copy this item")
+        .accessibilityAction(named: "Copy") {
+            copyItem()
+        }
         .onTapGesture {
-            syncEngine.copyLocalToClipboard(item)
+            copyItem()
+        }
+        .onKeyPress(.return, action: copyItemFromKeyboard)
+    }
+
+    private var rowWithLifecycle: some View {
+        interactiveRow
+        .confirmationDialog(
+            "Delete this clipboard item?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) { deleteItem() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the local copy. Already-synced cloud history is unchanged.")
         }
         .task(id: item.id) {
-            // Compute expensive values once per item, not on every render
-            cachedFullText = Self.computeFullText(item: item)
-            cachedDetectedURL = Self.computeDetectedURL(item: item)
-            cachedDetectedColor = Self.computeDetectedColor(item: item)
+            populateCachedValues()
         }
+    }
+
+    private func deleteItem() {
+        syncEngine.cancelSync(itemId: item.id)
+        let itemId = item.id
+        guard let freshItem = try? modelContext.fetch(
+            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
+        ).first else { return }
+        modelContext.delete(freshItem)
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.shared.error("Failed to delete clipboard item", category: .database, error: error)
+        }
+    }
+
+    private func copyItem() {
+        syncEngine.copyLocalToClipboard(item)
+    }
+
+    private func copyItemFromKeyboard() -> KeyPress.Result {
+        copyItem()
+        return .handled
+    }
+
+    private func populateCachedValues() {
+        cachedFullText = Self.computeFullText(item: item)
+        cachedDetectedURL = Self.computeDetectedURL(item: item)
+        cachedDetectedColor = Self.computeDetectedColor(item: item)
     }
 }
 
@@ -527,6 +629,7 @@ struct PopoverRowView: View {
 struct CloudSharedTabView: View {
     @ObservedObject var syncEngine: SyncEngine
     @Binding var searchText: String
+    @ObservedObject var localAvailability: SharedLocalAvailabilityIndex
     @ObservedObject private var store = SharedItemsStore.shared
     @ObservedObject private var directory = DeviceDirectoryStore.shared
     @State private var selectedDeviceFilter: UUID?
@@ -548,6 +651,7 @@ struct CloudSharedTabView: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: .infinity)
                     .controlSize(.small)
+                    .accessibilityLabel("Filter Shared items by device")
                     
                     Button(action: { loadItems(refresh: true) }) {
                         Image(systemName: "arrow.clockwise")
@@ -555,6 +659,8 @@ struct CloudSharedTabView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundColor(.accentColor)
+                    .help("Refresh Shared items")
+                    .accessibilityLabel("Refresh Shared items")
                 }
                 .padding(.horizontal, 4)
                 .padding(.bottom, 4)
@@ -604,7 +710,11 @@ struct CloudSharedTabView: View {
                             .padding(.bottom, 1)
 
                         ForEach(group.items) { item in
-                            CloudRowView(item: item, syncEngine: syncEngine)
+                            CloudRowView(
+                                item: item,
+                                syncEngine: syncEngine,
+                                localAvailability: localAvailability
+                            )
                         }
                     }
                     .padding(.bottom, 6)
@@ -680,6 +790,7 @@ struct CloudSharedTabView: View {
 struct CloudRowView: View {
     let item: SharedClipboardItem
     @ObservedObject var syncEngine: SyncEngine
+    @ObservedObject var localAvailability: SharedLocalAvailabilityIndex
     @ObservedObject private var directory = DeviceDirectoryStore.shared
     @State private var isHoveringImage = false
     @State private var fullImageData: Data?
@@ -699,7 +810,7 @@ struct CloudRowView: View {
     }
     
     var body: some View {
-        let localState = syncEngine.sharedItemLocalState(id: item.id)
+        let localState = localAvailability.state(for: item.id)
         HStack(alignment: .top, spacing: 12) {
             // Thumbnail for images
             if item.kind == "image", let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
@@ -771,7 +882,9 @@ struct CloudRowView: View {
                         Button(action: {
                             isBookmarking = true
                             Task {
-                                await syncEngine.bookmarkSharedItem(id: item.id)
+                                if await syncEngine.bookmarkSharedItem(id: item.id) {
+                                    localAvailability.markAvailable(id: item.id, bookmarked: true)
+                                }
                                 isBookmarking = false
                             }
                         }) {
@@ -785,6 +898,9 @@ struct CloudRowView: View {
                         .disabled(isBookmarking || localState.bookmarked || item.failure != nil)
                         .buttonStyle(.plain)
                         .help("Save in Bookmarks")
+                        .accessibilityLabel(
+                            localState.bookmarked ? "Already bookmarked" : "Save in Bookmarks"
+                        )
                     }
                     .onTapGesture {}
                 }
@@ -807,10 +923,28 @@ struct CloudRowView: View {
                 )
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            guard item.failure == nil else { return }
-            Task { await syncEngine.copySharedItemToClipboard(id: item.id) }
+        .focusable()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(item.kind == "image" ? "Shared image" : item.preview)
+        .accessibilityHint("Press Return to copy this Shared item")
+        .accessibilityAction(named: "Copy") {
+            copyItem()
         }
+        .onTapGesture {
+            copyItem()
+        }
+        .onKeyPress(.return, action: copyItemFromKeyboard)
+    }
+
+    private func copyItem() {
+        guard item.failure == nil else { return }
+        Task { await syncEngine.copySharedItemToClipboard(id: item.id) }
+    }
+
+    private func copyItemFromKeyboard() -> KeyPress.Result {
+        guard item.failure == nil else { return .ignored }
+        copyItem()
+        return .handled
     }
 
     private func failureIcon(_ failure: SharedItemFailure) -> String {
@@ -889,6 +1023,7 @@ struct EmptyTabView: View {
 
 struct URLPreviewView: View {
     let url: URL
+    @ObservedObject private var previewStore = URLPreviewStore.shared
     @State private var metadata: URLPreviewMetadata?
     @State private var isLoading = true
     
@@ -940,10 +1075,15 @@ struct URLPreviewView: View {
         .background(Color.blue.opacity(0.06))
         .cornerRadius(6)
         .help("Open \(url.absoluteString)")
-        .task(id: url.absoluteString) {
+        .accessibilityLabel("Open link to \(url.host(percentEncoded: false) ?? url.absoluteString)")
+        .accessibilityHint("Opens in your default browser")
+        .task(id: "\(url.absoluteString):\(previewStore.isEnabled)") {
             isLoading = true
-            metadata = await URLPreviewStore.shared.metadata(for: url)
+            metadata = await previewStore.metadata(for: url)
             isLoading = false
+        }
+        .onDisappear {
+            previewStore.cancel(for: url)
         }
     }
 }

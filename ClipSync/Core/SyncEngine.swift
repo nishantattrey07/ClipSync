@@ -15,6 +15,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var syncStatus: SyncStatus = .idle
     @Published public var lastSyncedItem: ClipboardItemRecord?
     @Published public var activeItemId: UUID?
+    @Published public private(set) var realtimeState: RealtimeConnectionState = .idle
 
     public let sharedStore = SharedItemsStore.shared
     public let deviceDirectory = DeviceDirectoryStore.shared
@@ -86,6 +87,10 @@ public final class SyncEngine: ObservableObject {
                 await self?.catchUpAfterReconnect()
             }
         }
+
+        realtimeManager.onConnectionStateChanged = { [weak self] state in
+            self?.realtimeState = state
+        }
     }
     
     public func startLocalMonitoring() {
@@ -99,6 +104,7 @@ public final class SyncEngine: ObservableObject {
         guard !isRunning else { return } // Idempotent start
         guard let derivedKeys = AppState.shared.derivedKeys else { return }
         isRunning = true
+        realtimeState = .connecting
         let channelIdStr = derivedKeys.channelId
         sharedStore.configure(keys: derivedKeys)
         deviceDirectory.configure(keys: derivedKeys)
@@ -122,6 +128,7 @@ public final class SyncEngine: ObservableObject {
     public func stop() {
         AppLogger.shared.info("stop called", category: .sync)
         isRunning = false
+        realtimeState = .idle
         // We explicitly DO NOT stop clipboardMonitor here, because local monitoring should run permanently.
         
         returnActiveUploadToPending()
@@ -990,8 +997,9 @@ public final class SyncEngine: ObservableObject {
         }
     }
 
-    public func bookmarkSharedItem(id: UUID) async {
-        guard let context = modelContext else { return }
+    @discardableResult
+    public func bookmarkSharedItem(id: UUID) async -> Bool {
+        guard let context = modelContext else { return false }
         do {
             let item = try await sharedStore.ensureFullContent(id: id)
             let itemId = item.id
@@ -1002,7 +1010,7 @@ public final class SyncEngine: ObservableObject {
                 existing.rawData = existing.rawData ?? item.rawData
                 existing.thumbnailData = existing.thumbnailData ?? item.thumbnailData
                 saveContext(context, message: "Failed to bookmark shared item")
-                return
+                return true
             }
 
             let localItem = LocalClipboardItem(
@@ -1027,39 +1035,11 @@ public final class SyncEngine: ObservableObject {
             }
             persisted.isBookmarked = true
             saveContext(context, message: "Failed to persist shared bookmark")
+            return true
         } catch {
             syncStatus = .error(error.localizedDescription)
+            return false
         }
-    }
-
-    public func isSharedItemAvailableLocally(id: UUID) -> Bool {
-        sharedItemLocalState(id: id).available
-    }
-
-    public func isSharedItemBookmarked(id: UUID) -> Bool {
-        sharedItemLocalState(id: id).bookmarked
-    }
-
-    public func sharedItemLocalState(id: UUID) -> (available: Bool, bookmarked: Bool) {
-        let item = localItem(matchingSharedId: id)
-        return (item != nil, item?.isBookmarked == true)
-    }
-
-    private func localItem(matchingSharedId id: UUID) -> LocalClipboardItem? {
-        guard let context = modelContext else { return nil }
-        let idMatches = try? context.fetch(
-            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == id })
-        )
-        if let item = idMatches?.first { return item }
-
-        guard let sharedItem = sharedStore.item(id: id), let rawData = sharedItem.rawData else {
-            return nil
-        }
-        let kind = sharedItem.kind
-        let candidates = try? context.fetch(
-            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.kind == kind })
-        )
-        return candidates?.first { $0.rawData == rawData }
     }
 
     @discardableResult

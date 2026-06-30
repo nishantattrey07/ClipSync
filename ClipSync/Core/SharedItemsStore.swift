@@ -34,6 +34,37 @@ public struct SharedClipboardItem: Identifiable, Equatable {
     }
 }
 
+public struct SharedLocalAvailability: Equatable {
+    public var available: Bool
+    public var bookmarked: Bool
+
+    public static let unavailable = SharedLocalAvailability(available: false, bookmarked: false)
+}
+
+@MainActor
+public final class SharedLocalAvailabilityIndex: ObservableObject {
+    @Published public private(set) var states: [UUID: SharedLocalAvailability] = [:]
+
+    public init() {}
+
+    public func rebuild(from items: [LocalClipboardItem]) {
+        states = Dictionary(uniqueKeysWithValues: items.map {
+            (
+                $0.id,
+                SharedLocalAvailability(available: true, bookmarked: $0.isBookmarked)
+            )
+        })
+    }
+
+    public func state(for id: UUID) -> SharedLocalAvailability {
+        states[id] ?? .unavailable
+    }
+
+    public func markAvailable(id: UUID, bookmarked: Bool) {
+        states[id] = SharedLocalAvailability(available: true, bookmarked: bookmarked)
+    }
+}
+
 @MainActor
 public final class SharedItemsStore: ObservableObject {
     public static let shared = SharedItemsStore()

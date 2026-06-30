@@ -17,7 +17,10 @@ public final class Preferences {
         }
         
         // Default auto-sync to enabled for new users
-        defaults.register(defaults: ["autoSyncEnabled": true])
+        defaults.register(defaults: [
+            "autoSyncEnabled": true,
+            "urlPreviewsEnabled": false
+        ])
     }
     
     public var pollingInterval: TimeInterval {
@@ -64,6 +67,11 @@ public final class Preferences {
     public var autoSyncEnabled: Bool {
         get { defaults.bool(forKey: "autoSyncEnabled") }
         set { defaults.set(newValue, forKey: "autoSyncEnabled") }
+    }
+
+    public var urlPreviewsEnabled: Bool {
+        get { defaults.bool(forKey: "urlPreviewsEnabled") }
+        set { defaults.set(newValue, forKey: "urlPreviewsEnabled") }
     }
     
     /// The UUID of the most recent remote item we've already processed.

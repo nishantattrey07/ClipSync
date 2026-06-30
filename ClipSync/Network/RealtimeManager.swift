@@ -2,15 +2,25 @@ import Foundation
 import Combine
 import Supabase
 
+public enum RealtimeConnectionState: Equatable {
+    case idle
+    case connecting
+    case live
+    case reconnecting(attempt: Int)
+    case actionRequired(String)
+}
+
 @MainActor
 public final class RealtimeManager: ObservableObject {
     @Published public var isSubscribed = false
+    @Published public private(set) var connectionState: RealtimeConnectionState = .idle
     
     private var channel: RealtimeChannelV2?
     private var channelId: String?
     private var shouldReconnect = false
     private var reconnectAttempts = 0
     private var reconnectTask: Task<Void, Never>?
+    private var clientStatusSubscription: RealtimeSubscription?
     private var statusSubscription: RealtimeSubscription?
     private var changeSubscriptions: [RealtimeSubscription] = []
     private var subscriptionGeneration = 0
@@ -18,6 +28,7 @@ public final class RealtimeManager: ObservableObject {
     public var onItemReceived: ((ClipboardItemRecord) -> Void)?
     public var onDeviceProfileChanged: ((ClipboardDeviceRecord) -> Void)?
     public var onReconnected: (() -> Void)?
+    public var onConnectionStateChanged: ((RealtimeConnectionState) -> Void)?
     
     public init() {}
     
@@ -27,7 +38,13 @@ public final class RealtimeManager: ObservableObject {
         reconnectTask?.cancel()
         reconnectTask = nil
         
-        try await openChannel(channelId: channelId, isReconnect: false)
+        setConnectionState(.connecting)
+        do {
+            try await openChannel(channelId: channelId, isReconnect: false)
+        } catch {
+            handleConnectionFailure(error)
+            throw error
+        }
     }
     
     private func openChannel(channelId: String, isReconnect: Bool) async throws {
@@ -41,6 +58,12 @@ public final class RealtimeManager: ObservableObject {
         // Unsubscribe from any existing channel
         statusSubscription?.cancel()
         statusSubscription = nil
+        clientStatusSubscription?.cancel()
+        clientStatusSubscription = client.realtimeV2.onStatusChange { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.handleClientStatusChange(status, generation: generation)
+            }
+        }
         changeSubscriptions.forEach { $0.cancel() }
         changeSubscriptions.removeAll()
         if let channel {
@@ -110,6 +133,7 @@ public final class RealtimeManager: ObservableObject {
         self.channel = newChannel
         self.isSubscribed = true
         self.reconnectAttempts = 0
+        setConnectionState(.live)
         
         if isReconnect {
             AppLogger.shared.info("Realtime reconnected", category: .network)
@@ -122,6 +146,8 @@ public final class RealtimeManager: ObservableObject {
         subscriptionGeneration += 1
         reconnectTask?.cancel()
         reconnectTask = nil
+        clientStatusSubscription?.cancel()
+        clientStatusSubscription = nil
         statusSubscription?.cancel()
         statusSubscription = nil
         changeSubscriptions.forEach { $0.cancel() }
@@ -132,6 +158,7 @@ public final class RealtimeManager: ObservableObject {
         self.channel = nil
         self.isSubscribed = false
         self.channelId = nil
+        setConnectionState(.idle)
     }
     
     private func handleStatusChange(_ status: RealtimeChannelStatus, generation: Int) {
@@ -143,8 +170,32 @@ public final class RealtimeManager: ObservableObject {
             reconnectTask?.cancel()
             reconnectTask = nil
             reconnectAttempts = 0
+            setConnectionState(.live)
         } else if status == .unsubscribed, shouldReconnect, wasSubscribed {
             scheduleReconnect()
+        }
+    }
+
+    private func handleClientStatusChange(_ status: RealtimeClientStatus, generation: Int) {
+        guard generation == subscriptionGeneration, shouldReconnect else { return }
+        switch status {
+        case .connected:
+            break
+        case .connecting:
+            if isSubscribed {
+                isSubscribed = false
+                scheduleReconnect()
+            } else if connectionState == .idle {
+                setConnectionState(.connecting)
+            }
+        case .disconnected:
+            isSubscribed = false
+            switch connectionState {
+            case .live, .reconnecting:
+                scheduleReconnect()
+            case .idle, .connecting, .actionRequired:
+                break
+            }
         }
     }
     
@@ -153,6 +204,7 @@ public final class RealtimeManager: ObservableObject {
         
         reconnectAttempts += 1
         let delaySeconds = min(30, max(1, 1 << min(reconnectAttempts - 1, 5)))
+        setConnectionState(.reconnecting(attempt: reconnectAttempts))
         AppLogger.shared.warning(
             "Realtime disconnected, reconnecting in \(delaySeconds)s",
             category: .network
@@ -171,9 +223,45 @@ public final class RealtimeManager: ObservableObject {
             } catch {
                 await MainActor.run {
                     AppLogger.shared.error("Realtime reconnect failed", category: .network, error: error)
-                    self?.scheduleReconnect()
+                    self?.handleConnectionFailure(error)
                 }
             }
         }
+    }
+
+    private func handleConnectionFailure(_ error: Error) {
+        if RealtimeConnectionPolicy.isActionRequired(error) {
+            shouldReconnect = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            clientStatusSubscription?.cancel()
+            clientStatusSubscription = nil
+            statusSubscription?.cancel()
+            statusSubscription = nil
+            changeSubscriptions.forEach { $0.cancel() }
+            changeSubscriptions.removeAll()
+            setConnectionState(.actionRequired(error.localizedDescription))
+        } else {
+            scheduleReconnect()
+        }
+    }
+
+    private func setConnectionState(_ state: RealtimeConnectionState) {
+        guard connectionState != state else { return }
+        connectionState = state
+        onConnectionStateChanged?(state)
+    }
+}
+
+enum RealtimeConnectionPolicy {
+    static func isActionRequired(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.code == 401 || nsError.code == 403 { return true }
+        let message = error.localizedDescription.lowercased()
+        let permanentMarkers = [
+            "42501", "authentication", "authorization", "invalid api key", "invalid jwt",
+            "permission denied", "publication", "relation", "schema", "table"
+        ]
+        return permanentMarkers.contains(where: message.contains)
     }
 }

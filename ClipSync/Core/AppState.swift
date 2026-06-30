@@ -13,7 +13,6 @@ public final class AppState: ObservableObject {
     @Published public var state: State = .unconfigured
     private var configurationTask: Task<Void, Never>?
     @Published public var derivedKeys: DerivedKeys?
-    @Published public var isConnected = false
     @Published public var channelSecretWarning: String?
 
     public static let shared = AppState()
@@ -29,7 +28,6 @@ public final class AppState: ObservableObject {
             _ = try DeviceIdentityStore.shared.requireIdentity()
         } catch {
             self.state = .error(error.localizedDescription)
-            self.isConnected = false
             return
         }
         let credentials: KeychainHelper.AppCredentials
@@ -37,7 +35,6 @@ public final class AppState: ObservableObject {
             credentials = try KeychainHelper.shared.readCredentials()
         } catch {
             self.state = .error(error.localizedDescription)
-            self.isConnected = false
             return
         }
         if credentials.supabaseURL != nil,
@@ -78,18 +75,15 @@ public final class AppState: ObservableObject {
 
                     self.derivedKeys = keys
                     self.state = .configured
-                    self.isConnected = true
                     AppLogger.shared.info("Successfully configured and connected.", category: .general)
                 } catch {
                     AppLogger.shared.error("Error during initialization", category: .general, error: error)
                     self.state = .error("Failed to connect: \(error.localizedDescription)")
-                    self.isConnected = false
                 }
             }
         } else {
             AppLogger.shared.info("Keychain credentials missing.", category: .general)
             self.state = .unconfigured
-            self.isConnected = false
         }
     }
 
@@ -135,7 +129,6 @@ public final class AppState: ObservableObject {
             self.derivedKeys = keys
             
             self.state = .configured
-            self.isConnected = true
             self.channelSecretWarning = nil
             Preferences.shared.isConfigured = true
             
@@ -159,7 +152,6 @@ public final class AppState: ObservableObject {
         DeviceDirectoryStore.shared.resetConnection()
         self.derivedKeys = nil
         self.channelSecretWarning = nil
-        self.isConnected = false
         self.state = .unconfigured
     }
 

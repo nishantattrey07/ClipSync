@@ -24,6 +24,7 @@ public struct SetupView: View {
                 .scaledToFit()
                 .frame(width: 60, height: 60)
                 .foregroundColor(.blue)
+                .accessibilityHidden(true)
             
             Text("Welcome to ClipSync")
                 .font(.title2)
@@ -57,6 +58,7 @@ public struct SetupView: View {
                         }
                         .buttonStyle(.borderless)
                         .help(revealSecret ? "Hide secret" : "Show secret")
+                        .accessibilityLabel(revealSecret ? "Hide E2E secret" : "Show E2E secret")
 
                         Button(action: copySecret) {
                             Image(systemName: "doc.on.doc")
@@ -64,6 +66,8 @@ public struct SetupView: View {
                         .buttonStyle(.borderless)
                         .disabled(clipboardSecret.isEmpty)
                         .help("Copy secret")
+                        .accessibilityLabel("Copy E2E secret")
+                        .accessibilityHint("Copies the secret so it can be entered on another device")
                     }
 
                     HStack {

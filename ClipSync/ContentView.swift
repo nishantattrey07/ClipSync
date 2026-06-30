@@ -20,6 +20,14 @@ enum AppTab: String, CaseIterable {
         case .settings: return "gearshape.fill"
         }
     }
+
+    var shortcut: KeyEquivalent {
+        switch self {
+        case .home: return "1"
+        case .instructions: return "2"
+        case .settings: return "3"
+        }
+    }
 }
 
 struct ContentView: View {
@@ -63,8 +71,10 @@ struct ContentView: View {
                         .cornerRadius(8)
                     }
                     .buttonStyle(.plain)
-                    .focusable(false)
                     .contentShape(Rectangle())
+                    .keyboardShortcut(tab.shortcut, modifiers: .command)
+                    .accessibilityLabel(tab.rawValue)
+                    .accessibilityHint("Open the \(tab.rawValue) section")
                 }
                 
                 Spacer()
@@ -83,6 +93,8 @@ struct ContentView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("q", modifiers: .command)
+                .accessibilityLabel("Quit ClipSync")
                 .padding(.bottom, 8)
             }
             .padding()

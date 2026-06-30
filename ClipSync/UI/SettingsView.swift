@@ -12,6 +12,7 @@ public struct SettingsView: View {
     @ObservedObject private var syncEngine: SyncEngine
     @ObservedObject private var directory = DeviceDirectoryStore.shared
     @ObservedObject private var identityStore = DeviceIdentityStore.shared
+    @ObservedObject private var urlPreviewStore = URLPreviewStore.shared
     @State private var showClearConfirmation = false
     @State private var autoSyncEnabled: Bool = Preferences.shared.autoSyncEnabled
     @State private var textRetention: RetentionOption = RetentionOption(rawValue: Preferences.shared.textRetentionPeriod) ?? .never
@@ -222,6 +223,19 @@ public struct SettingsView: View {
                     }
                     
                     Text("When enabled, all copied items will be automatically uploaded.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Toggle(
+                        "Fetch website titles for copied links",
+                        isOn: Binding(
+                            get: { urlPreviewStore.isEnabled },
+                            set: { urlPreviewStore.setEnabled($0) }
+                        )
+                    )
+                    .toggleStyle(.switch)
+
+                    Text("Off by default. When enabled, ClipSync contacts public HTTPS sites after removing ordinary query strings. Sensitive and private-network links are never fetched.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     
@@ -471,49 +485,38 @@ public struct SettingsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(connectionColor.opacity(0.3), lineWidth: 1)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(connectionTitle). \(connectionDetail ?? "")")
     }
     
     private var connectionColor: Color {
-        switch appState.state {
-        case .configured:
-            if case .error = syncEngine.syncStatus { return .orange }
-            return .green
-        case .connecting: return .blue
-        case .error: return .red
-        case .unconfigured: return .secondary
+        switch connectionPresentation {
+        case .live: return .green
+        case .connecting, .validating: return .blue
+        case .reconnecting, .degraded: return .orange
+        case .notConfigured: return .secondary
+        case .actionRequired, .configurationError: return .red
         }
     }
     
     private var connectionTitle: String {
-        switch appState.state {
-        case .configured:
-            if case .error(let msg) = syncEngine.syncStatus { return "Sync Error: \(msg)" }
-            return "Connected & Ready"
-        case .connecting: return "Connecting..."
-        case .error(let msg): return "Error: \(msg)"
-        case .unconfigured: return "Not Configured"
-        }
+        connectionPresentation.title
     }
     
     private var connectionDetail: String? {
-        switch appState.state {
-        case .configured:
-            if case .error = syncEngine.syncStatus { return "The connection is active but a sync operation failed." }
-            return "Supabase connection is active."
-        case .connecting: return "Establishing connection..."
-        case .error:
-            if identityStore.errorMessage != nil {
-                return "Keychain access failed. Local clipboard history remains available."
-            }
-            return "Check your credentials and network connection."
-        case .unconfigured: return "Go to Home to set up your Supabase connection."
-        }
+        connectionPresentation.detail
     }
     
     private var connectionShowsRetry: Bool {
-        if case .error = appState.state { return true }
-        if case .error = syncEngine.syncStatus { return true }
-        return false
+        connectionPresentation.showsRetry
+    }
+
+    private var connectionPresentation: ConnectionPresentation {
+        .resolve(
+            configuration: appState.state,
+            realtime: syncEngine.realtimeState,
+            sync: syncEngine.syncStatus
+        )
     }
 
     private func retryConnection() {

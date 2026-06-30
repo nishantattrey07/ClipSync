@@ -430,10 +430,21 @@ struct PopoverRowView: View {
                             Image(systemName: "cloud.fill")
                                 .foregroundColor(.green)
                                 .font(.system(size: 11))
-                        } else if item.syncState == "syncing" {
+                        } else if item.syncState == SyncEngine.OutboundState.uploading.rawValue {
                             ProgressView()
                                 .controlSize(.mini)
-                        } else if item.syncState == "failed" {
+                                .help("Uploading")
+                        } else if item.syncState == SyncEngine.OutboundState.retryWaiting.rawValue {
+                            Button(action: {
+                                syncEngine.syncItemManually(itemId: item.id)
+                            }) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .foregroundColor(.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.syncError ?? "Waiting to retry")
+                        } else if item.syncState == SyncEngine.OutboundState.terminalFailure.rawValue
+                                    || item.syncState == "failed" {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)
                             }) {
@@ -441,6 +452,16 @@ struct PopoverRowView: View {
                                     .foregroundColor(.red)
                             }
                             .buttonStyle(.plain)
+                            .help(item.syncError ?? "Upload failed. Click to retry.")
+                        } else if item.syncState == SyncEngine.OutboundState.pending.rawValue {
+                            Button(action: {
+                                syncEngine.syncItemManually(itemId: item.id)
+                            }) {
+                                Image(systemName: "icloud.and.arrow.up")
+                                    .foregroundColor(.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Queued for upload")
                         } else {
                             Button(action: {
                                 syncEngine.syncItemManually(itemId: item.id)

@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 
-public enum ClipboardContent {
+public enum ClipboardContent: Sendable {
     case text(String, rtfData: Data? = nil)
     case image(data: Data, mimeType: String, thumbnailData: Data?)
     case unsupported
@@ -11,6 +11,7 @@ public enum ClipboardContent {
 public final class ClipboardMonitor: ObservableObject {
     @Published public var lastChangeCount: Int = 0
     private var monitorTask: Task<Void, Never>?
+    private var processingTask: Task<Void, Never>?
     private var suppressNextChange = false
     public var onClipboardChanged: ((ClipboardContent) -> Void)?
     
@@ -38,6 +39,8 @@ public final class ClipboardMonitor: ObservableObject {
     public func stopMonitoring() {
         monitorTask?.cancel()
         monitorTask = nil
+        processingTask?.cancel()
+        processingTask = nil
     }
     
     private func checkForChanges() {
@@ -51,16 +54,19 @@ public final class ClipboardMonitor: ObservableObject {
             return
         }
         
-        if let content = readClipboard() {
-            AppLogger.shared.debug("Successfully read content", category: .clipboard)
-            onClipboardChanged?(content)
-        } else {
-            AppLogger.shared.debug("readClipboard returned nil or unsupported", category: .clipboard)
+        let snapshot = ContentProcessor.captureClipboard(pasteboard)
+        processingTask?.cancel()
+        processingTask = Task { [weak self] in
+            let content = await ContentProcessor.process(snapshot)
+            guard !Task.isCancelled, let self else { return }
+            if let content {
+                AppLogger.shared.debug("Successfully processed clipboard content", category: .clipboard)
+                self.onClipboardChanged?(content)
+            } else {
+                AppLogger.shared.debug("Clipboard content was unsupported", category: .clipboard)
+            }
+            self.processingTask = nil
         }
-    }
-    
-    public func readClipboard() -> ClipboardContent? {
-        return ContentProcessor.processClipboard(pasteboard)
     }
     
     public func writeToClipboard(_ content: ClipboardContent) {

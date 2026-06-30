@@ -44,20 +44,31 @@ public final class SharedItemsStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var deviceFilter: UUID?
 
-    private let repository: ClipboardRepository
+    private let repository: any ClipboardRepositoryProtocol
     private var keys: DerivedKeys?
     private var cursor: (timestamp: Date, id: UUID)?
     private let pageSize = 50
+    private var queryGeneration: UInt64 = 0
+    private var loadingGeneration: UInt64?
 
-    public init(repository: ClipboardRepository? = nil) {
-        self.repository = repository ?? .shared
+    init(repository: (any ClipboardRepositoryProtocol)? = nil) {
+        self.repository = repository ?? ClipboardRepository.shared
     }
 
     public func configure(keys: DerivedKeys) {
+        if self.keys?.channelId != keys.channelId {
+            invalidateQuery()
+            items = []
+            cursor = nil
+            deviceFilter = nil
+            hasMore = true
+            errorMessage = nil
+        }
         self.keys = keys
     }
 
     public func resetConnection() {
+        invalidateQuery()
         keys = nil
         items = []
         cursor = nil
@@ -67,29 +78,64 @@ public final class SharedItemsStore: ObservableObject {
     }
 
     public func loadInitial(deviceFilter: UUID? = nil) async {
-        guard keys != nil else { return }
+        guard let keys else { return }
+        invalidateQuery()
+        let generation = queryGeneration
         self.deviceFilter = deviceFilter
         items = []
         cursor = nil
         hasMore = true
-        await loadNextPage()
+        errorMessage = nil
+        await loadPage(
+            generation: generation,
+            channelId: keys.channelId,
+            deviceFilter: deviceFilter,
+            cursor: nil
+        )
     }
 
     public func loadNextPage() async {
-        guard !isLoading, hasMore, let keys else { return }
+        guard hasMore, let keys else { return }
+        let generation = queryGeneration
+        guard loadingGeneration != generation else { return }
+        await loadPage(
+            generation: generation,
+            channelId: keys.channelId,
+            deviceFilter: deviceFilter,
+            cursor: cursor
+        )
+    }
+
+    private func loadPage(
+        generation: UInt64,
+        channelId: String,
+        deviceFilter: UUID?,
+        cursor requestCursor: (timestamp: Date, id: UUID)?
+    ) async {
+        guard generation == queryGeneration else { return }
+        loadingGeneration = generation
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if generation == queryGeneration, loadingGeneration == generation {
+                loadingGeneration = nil
+                isLoading = false
+            }
+        }
 
         do {
             let records = try await repository.fetchCloudItems(
-                channelId: keys.channelId,
+                channelId: channelId,
                 limit: pageSize,
-                beforeTimestamp: cursor?.timestamp,
-                beforeId: cursor?.id,
+                beforeTimestamp: requestCursor?.timestamp,
+                beforeId: requestCursor?.id,
                 deviceId: deviceFilter
             )
+            guard generation == queryGeneration,
+                  let currentKeys = keys,
+                  currentKeys.channelId == channelId,
+                  self.deviceFilter == deviceFilter else { return }
             for record in records {
-                merge(decode(record, using: keys))
+                merge(decode(record, using: currentKeys))
             }
             if let oldest = records.last {
                 cursor = (oldest.createdAt, oldest.id)
@@ -97,6 +143,7 @@ public final class SharedItemsStore: ObservableObject {
             hasMore = records.count == pageSize
             errorMessage = nil
         } catch {
+            guard generation == queryGeneration else { return }
             errorMessage = error.localizedDescription
             AppLogger.shared.error("Shared items fetch failed", category: .sync, error: error)
         }
@@ -133,7 +180,7 @@ public final class SharedItemsStore: ObservableObject {
         let encrypted = try await repository.downloadImage(path: imagePath)
         item.rawData = try Encryption.decrypt(encrypted, using: keys.encryptionKey)
         if item.thumbnailData == nil, let rawData = item.rawData {
-            item.thumbnailData = ContentProcessor.generateThumbnail(from: rawData)
+            item.thumbnailData = await ContentProcessor.generateThumbnailAsync(from: rawData)
         }
         merge(item)
         return item
@@ -213,6 +260,14 @@ public final class SharedItemsStore: ObservableObject {
 
     func mergeForTesting(_ item: SharedClipboardItem) {
         merge(item)
+    }
+
+    var queryGenerationForTesting: UInt64 { queryGeneration }
+
+    private func invalidateQuery() {
+        queryGeneration &+= 1
+        loadingGeneration = nil
+        isLoading = false
     }
 }
 

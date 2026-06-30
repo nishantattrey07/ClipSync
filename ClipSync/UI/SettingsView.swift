@@ -218,6 +218,7 @@ public struct SettingsView: View {
                     .toggleStyle(.switch)
                     .onChange(of: autoSyncEnabled) { _, newValue in
                         Preferences.shared.autoSyncEnabled = newValue
+                        syncEngine.autoSyncPreferenceChanged(enabled: newValue)
                     }
                     
                     Text("When enabled, all copied items will be automatically uploaded.")

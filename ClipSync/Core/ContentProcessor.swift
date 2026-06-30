@@ -1,179 +1,197 @@
 import AppKit
+import ImageIO
 import UniformTypeIdentifiers
 
+public enum ClipboardImageFormat: Sendable {
+    case png
+    case other
+}
+
+public struct ClipboardSnapshot: Sendable {
+    let containsFileURLs: Bool
+    let fileURLs: [URL]
+    let imageData: Data?
+    let imageFormat: ClipboardImageFormat?
+    let text: String?
+    let rtfData: Data?
+}
+
 public final class ContentProcessor {
-    
-    /// Image file extensions we recognize when reading file URLs from clipboard
-    private static let imageExtensions: Set<String> = [
+    nonisolated private static let imageExtensions: Set<String> = [
         "jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "heic", "heif", "webp", "svg"
     ]
-    
-    /// Maximum file size we'll attempt to read from disk (20 MB)
-    private static let maxFileReadSize: UInt64 = 20_000_000
-    
-    public static func processClipboard(_ pasteboard: NSPasteboard) -> ClipboardContent? {
-        let hasFileURL = pasteboard.types?.contains(.fileURL) ?? false
-        
-        // ── 1. File URL present → Finder copy ──
-        // When you copy a file in Finder, macOS places both a file URL and a string
-        // (the filename) on the clipboard. We must handle file URLs FIRST to avoid
-        // capturing filenames as plain text.
-        if hasFileURL {
-            if let urls = pasteboard.readObjects(
+    nonisolated private static let maxFileReadSize: UInt64 = 20_000_000
+    nonisolated static let maxInMemoryImageSize = 50_000_000
+
+    /// NSPasteboard access stays on the main actor. The returned snapshot contains
+    /// only value types and can safely be processed by a utility task.
+    @MainActor
+    public static func captureClipboard(_ pasteboard: NSPasteboard) -> ClipboardSnapshot {
+        let containsFileURLs = pasteboard.types?.contains(.fileURL) ?? false
+        let fileURLs = containsFileURLs
+            ? (pasteboard.readObjects(
                 forClasses: [NSURL.self],
                 options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL], !urls.isEmpty {
-                
-                // Single image file → read actual image data from disk
-                if urls.count == 1, isImageFile(urls[0]) {
-                    if let imageContent = readImageFromFile(urls[0]) {
-                        return imageContent
-                    }
-                }
-                
-                // If it's multiple files or a non-image file, return their paths as text
-                // instead of falling through to the default plain text (which is just the filename).
-                let paths = urls.map { $0.path }.joined(separator: "\n")
-                return .text(paths, rtfData: nil)
+            ) as? [URL] ?? [])
+            : []
+
+        let imageData: Data?
+        let imageFormat: ClipboardImageFormat?
+        if !containsFileURLs, let tiff = pasteboard.data(forType: .tiff) {
+            imageData = tiff
+            imageFormat = .other
+        } else if !containsFileURLs, let png = pasteboard.data(forType: .png) {
+            imageData = png
+            imageFormat = .png
+        } else {
+            imageData = nil
+            imageFormat = nil
+        }
+
+        return ClipboardSnapshot(
+            containsFileURLs: containsFileURLs,
+            fileURLs: fileURLs,
+            imageData: imageData,
+            imageFormat: imageFormat,
+            text: pasteboard.string(forType: .string),
+            rtfData: pasteboard.data(forType: .rtf) ?? pasteboard.data(forType: .rtfd)
+        )
+    }
+
+    nonisolated public static func process(_ snapshot: ClipboardSnapshot) async -> ClipboardContent? {
+        await Task.detached(priority: .utility) {
+            processSnapshot(snapshot)
+        }.value
+    }
+
+    nonisolated static func processSnapshot(_ snapshot: ClipboardSnapshot) -> ClipboardContent? {
+        if snapshot.containsFileURLs, !snapshot.fileURLs.isEmpty {
+            if snapshot.fileURLs.count == 1,
+               isImageFile(snapshot.fileURLs[0]),
+               let image = readImageFromFile(snapshot.fileURLs[0]) {
+                return image
             }
+            return .text(snapshot.fileURLs.map(\.path).joined(separator: "\n"), rtfData: nil)
         }
-        
-        // ── 2. No file URL → check for raw image data (screenshots, in-app copies) ──
-        // Screenshots and "Copy Image" in browsers put TIFF/PNG directly on the clipboard
-        // without a file URL. We check this BEFORE string because some apps also put a
-        // text description alongside image data.
-        if !hasFileURL {
-            if let tiffData = pasteboard.data(forType: .tiff) {
-                if let (data, mime) = canonicalizeImage(tiffData, type: .tiff) {
-                    let thumbnail = generateThumbnail(from: data)
-                    return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
-                }
-            } else if let pngData = pasteboard.data(forType: .png) {
-                if let (data, mime) = canonicalizeImage(pngData, type: .png) {
-                    let thumbnail = generateThumbnail(from: data)
-                    return .image(data: data, mimeType: mime, thumbnailData: thumbnail)
-                }
-            }
+
+        if let imageData = snapshot.imageData,
+           isSourceImageSizeAllowed(imageData.count),
+           let imageFormat = snapshot.imageFormat,
+           let (data, mimeType) = canonicalizeImage(imageData, format: imageFormat) {
+            return .image(
+                data: data,
+                mimeType: mimeType,
+                thumbnailData: generateThumbnail(from: data)
+            )
         }
-        
-        // ── 3. Fall back to plain text ──
-        if let string = pasteboard.string(forType: .string) {
-            let rtfData = pasteboard.data(forType: .rtf) ?? pasteboard.data(forType: .rtfd)
-            return .text(string, rtfData: rtfData)
+
+        if let text = snapshot.text {
+            return .text(text, rtfData: snapshot.rtfData)
         }
-        
         return .unsupported
     }
-    
-    // MARK: - File URL Helpers
-    
-    /// Check if a URL points to a recognized image file
-    private static func isImageFile(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        return imageExtensions.contains(ext)
+
+    nonisolated private static func isImageFile(_ url: URL) -> Bool {
+        imageExtensions.contains(url.pathExtension.lowercased())
     }
-    
-    /// Read image data from a file URL, respecting size limits
-    private static func readImageFromFile(_ url: URL) -> ClipboardContent? {
-        // Check file size before reading
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileSize = attrs[.size] as? UInt64,
-              fileSize <= maxFileReadSize else {
-            AppLogger.shared.warning("Image file too large or unreadable: \(url.lastPathComponent)", category: .clipboard)
+
+    nonisolated private static func readImageFromFile(_ url: URL) -> ClipboardContent? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let fileSize = values.fileSize,
+              fileSize >= 0,
+              UInt64(fileSize) <= maxFileReadSize,
+              let sourceData = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
             return nil
         }
-        
-        // Use NSImage to handle all macOS-supported image formats
-        // (PNG, JPEG, TIFF, HEIC, WebP, etc.)
-        guard let image = NSImage(contentsOf: url),
-              let tiffData = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiffData) else {
-            AppLogger.shared.warning("Could not load image: \(url.lastPathComponent)", category: .clipboard)
+
+        let format: ClipboardImageFormat = url.pathExtension.lowercased() == "png" ? .png : .other
+        guard let (data, mimeType) = canonicalizeImage(sourceData, format: format) else {
             return nil
         }
-        
-        let ext = url.pathExtension.lowercased()
-        let isPNG = (ext == "png")
-        
-        if isPNG {
-            if let pngData = rep.representation(using: .png, properties: [:]) {
-                let thumbnail = generateThumbnail(from: pngData)
-                return .image(data: pngData, mimeType: "image/png", thumbnailData: thumbnail)
-            }
-        } else {
-            if let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
-                let thumbnail = generateThumbnail(from: jpegData)
-                return .image(data: jpegData, mimeType: "image/jpeg", thumbnailData: thumbnail)
-            }
-        }
-        
-        return nil
+        return .image(
+            data: data,
+            mimeType: mimeType,
+            thumbnailData: generateThumbnail(from: data)
+        )
     }
-    
-    // MARK: - Image Processing
-    
-    public static func canonicalizeImage(_ data: Data, type: NSBitmapImageRep.FileType) -> (Data, String)? {
-        guard let rep = NSBitmapImageRep(data: data) else { return nil }
-        
-        if type == .png {
+
+    nonisolated public static func canonicalizeImage(
+        _ data: Data,
+        format: ClipboardImageFormat
+    ) -> (Data, String)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        switch format {
+        case .png:
             return (data, "image/png")
+        case .other:
+            break
         }
-        
-        // Convert other image formats to JPEG at 85% quality to save space
-        if let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
-            return (jpegData, "image/jpeg")
-        }
-        
-        return nil
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              let encoded = encode(
+                image,
+                type: UTType.jpeg.identifier as CFString,
+                properties: [kCGImageDestinationLossyCompressionQuality: 0.85]
+              ) else { return nil }
+        return (encoded, "image/jpeg")
     }
-    
-    public static func generateThumbnail(from data: Data) -> Data? {
-        guard let image = NSImage(data: data) else { return nil }
-        
-        let targetSize = NSSize(width: 256, height: 256)
-        let ratio = min(targetSize.width / image.size.width, targetSize.height / image.size.height)
-        
-        if ratio >= 1.0 { return data }
-        
-        let newSize = NSSize(width: image.size.width * ratio, height: image.size.height * ratio)
-        
-        // Use modern drawing handler instead of deprecated lockFocus/unlockFocus.
-        // This is thread-safe and works off the main thread.
-        let thumbnail = NSImage(size: newSize, flipped: false) { drawRect in
-            image.draw(in: drawRect, from: .zero, operation: .copy, fraction: 1.0)
-            return true
-        }
-        
-        guard let tiffData = thumbnail.tiffRepresentation,
-              let bitmapRep = NSBitmapImageRep(data: tiffData) else {
+
+    nonisolated public static func generateThumbnail(from data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 256,
+                kCGImageSourceShouldCacheImmediately: false
+              ] as CFDictionary) else { return nil }
+        return encode(
+            image,
+            type: UTType.jpeg.identifier as CFString,
+            properties: [kCGImageDestinationLossyCompressionQuality: 0.7]
+        )
+    }
+
+    nonisolated public static func generateThumbnailAsync(from data: Data) async -> Data? {
+        await Task.detached(priority: .utility) {
+            generateThumbnail(from: data)
+        }.value
+    }
+
+    nonisolated private static func encode(
+        _ image: CGImage,
+        type: CFString,
+        properties: [CFString: Any]
+    ) -> Data? {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, type, 1, nil) else {
             return nil
         }
-        return bitmapRep.representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
     }
-    
-    // MARK: - Utilities
-    
-    public static func canonicalBytes(for content: ClipboardContent) -> Data? {
+
+    nonisolated public static func canonicalBytes(for content: ClipboardContent) -> Data? {
         switch content {
-        case .text(let str, _):
-            return str.data(using: .utf8)
-        case .image(let data, _, _):
-            return data
-        case .unsupported:
-            return nil
+        case .text(let string, _): return string.data(using: .utf8)
+        case .image(let data, _, _): return data
+        case .unsupported: return nil
         }
     }
-    
-    public static func isWithinSizeLimit(_ content: ClipboardContent) -> Bool {
+
+    nonisolated public static func isWithinSizeLimit(_ content: ClipboardContent) -> Bool {
         switch content {
-        case .text(let str, _):
-            // Limit text to 5MB
-            return str.utf8.count <= 5_000_000
-        case .image(let data, _, _):
-            // Limit image to 50MB
-            return data.count <= 50_000_000
-        case .unsupported:
-            return false
+        case .text(let string, _): return string.utf8.count <= 5_000_000
+        case .image(let data, _, _): return data.count <= 50_000_000
+        case .unsupported: return false
         }
+    }
+
+    nonisolated static func isSourceImageSizeAllowed(_ byteCount: Int) -> Bool {
+        byteCount >= 0 && byteCount <= maxInMemoryImageSize
     }
 }

@@ -1,7 +1,36 @@
 import Foundation
 import Supabase
 
-public final class ClipboardRepository {
+protocol ClipboardRepositoryProtocol: AnyObject {
+    func fetchCloudItems(
+        channelId: String,
+        limit: Int,
+        beforeTimestamp: Date?,
+        beforeId: UUID?,
+        deviceId: UUID?
+    ) async throws -> [ClipboardItemRecord]
+
+    func downloadImage(path: String) async throws -> Data
+}
+
+protocol OutboundClipboardRepositoryProtocol: AnyObject {
+    func insertClipboardItem(
+        id: UUID,
+        channelId: String,
+        deviceId: UUID,
+        deviceSecret: String,
+        kind: String,
+        payloadVersion: Int16,
+        ciphertext: String?,
+        imagePath: String?,
+        thumbnailCiphertext: String?,
+        mimeType: String?
+    ) async throws -> ClipboardInsertResult
+
+    func uploadImage(id: UUID, data: Data) async throws -> String
+}
+
+public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundClipboardRepositoryProtocol {
     public static let shared = ClipboardRepository()
 
     private func getClient() throws -> SupabaseClient {

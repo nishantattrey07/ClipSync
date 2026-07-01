@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-public enum ClipboardImageFormat: Sendable {
+public enum ClipboardImageFormat: Sendable, Equatable {
     case png
     case other
 }
@@ -22,6 +22,8 @@ public final class ContentProcessor {
     ]
     nonisolated private static let maxFileReadSize: UInt64 = 20_000_000
     nonisolated static let maxInMemoryImageSize = 50_000_000
+    nonisolated static let maxImageDimension = 16_384
+    nonisolated static let maxDecodedPixelCount = 40_000_000
 
     /// NSPasteboard access stays on the main actor. The returned snapshot contains
     /// only value types and can safely be processed by a utility task.
@@ -37,12 +39,12 @@ public final class ContentProcessor {
 
         let imageData: Data?
         let imageFormat: ClipboardImageFormat?
-        if !containsFileURLs, let tiff = pasteboard.data(forType: .tiff) {
-            imageData = tiff
-            imageFormat = .other
-        } else if !containsFileURLs, let png = pasteboard.data(forType: .png) {
+        if !containsFileURLs, let png = pasteboard.data(forType: .png) {
             imageData = png
             imageFormat = .png
+        } else if !containsFileURLs, let tiff = pasteboard.data(forType: .tiff) {
+            imageData = tiff
+            imageFormat = .other
         } else {
             imageData = nil
             imageFormat = nil
@@ -119,8 +121,7 @@ public final class ContentProcessor {
         _ data: Data,
         format: ClipboardImageFormat
     ) -> (Data, String)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0 else { return nil }
+        guard let source = validatedImageSource(data) else { return nil }
         switch format {
         case .png:
             return (data, "image/png")
@@ -134,14 +135,13 @@ public final class ContentProcessor {
                 image,
                 type: UTType.jpeg.identifier as CFString,
                 properties: [kCGImageDestinationLossyCompressionQuality: 0.85]
-              ) else { return nil }
+              ),
+              isSourceImageSizeAllowed(encoded.count) else { return nil }
         return (encoded, "image/jpeg")
     }
 
     nonisolated public static func generateThumbnail(from data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [
-            kCGImageSourceShouldCache: false
-        ] as CFDictionary),
+        guard let source = validatedImageSource(data),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
@@ -193,5 +193,41 @@ public final class ContentProcessor {
 
     nonisolated static func isSourceImageSizeAllowed(_ byteCount: Int) -> Bool {
         byteCount >= 0 && byteCount <= maxInMemoryImageSize
+    }
+
+    nonisolated static func imageDimensionsAreAllowed(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary) else { return false }
+        return imageDimensionsAreAllowed(source)
+    }
+
+    nonisolated static func imageDimensionsAreAllowed(width: Int, height: Int) -> Bool {
+        width > 0
+            && height > 0
+            && width <= maxImageDimension
+            && height <= maxImageDimension
+            && width <= maxDecodedPixelCount / height
+    }
+
+    nonisolated private static func validatedImageSource(_ data: Data) -> CGImageSource? {
+        guard isSourceImageSizeAllowed(data.count),
+              let source = CGImageSourceCreateWithData(data as CFData, [
+                kCGImageSourceShouldCache: false
+              ] as CFDictionary),
+              CGImageSourceGetCount(source) > 0,
+              imageDimensionsAreAllowed(source) else { return nil }
+        return source
+    }
+
+    nonisolated private static func imageDimensionsAreAllowed(_ source: CGImageSource) -> Bool {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+            return false
+        }
+        return imageDimensionsAreAllowed(width: width, height: height)
     }
 }

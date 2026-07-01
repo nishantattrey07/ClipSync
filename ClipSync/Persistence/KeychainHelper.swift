@@ -76,10 +76,26 @@ public final class KeychainHelper {
 
         // One-time migration from releases that stored only kSecAttrAccount.
         guard let legacy = try copyLegacyData(key: key) else { return nil }
-        let legacyData = legacy.data
-        try saveData(key: key, data: legacyData)
-        try delete(query: [kSecValuePersistentRef as String: legacy.persistentReference])
-        return legacyData
+        return try Self.migrateLegacyData(
+            legacy.data,
+            persistentReference: legacy.persistentReference,
+            persistNamespaced: { try saveData(key: key, data: $0) },
+            deleteLegacyReference: {
+                try delete(query: [kSecValuePersistentRef as String: $0])
+            }
+        )
+    }
+
+    @discardableResult
+    static func migrateLegacyData(
+        _ data: Data,
+        persistentReference: Data,
+        persistNamespaced: (Data) throws -> Void,
+        deleteLegacyReference: (Data) throws -> Void
+    ) throws -> Data {
+        try persistNamespaced(data)
+        try deleteLegacyReference(persistentReference)
+        return data
     }
 
     private func copyLegacyData(key: String) throws -> (data: Data, persistentReference: Data)? {

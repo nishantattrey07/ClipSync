@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftData
 
 struct PersistenceStoreManager {
@@ -68,11 +69,13 @@ struct PersistenceStoreManager {
     struct SnapshotFile: Codable, Equatable {
         let relativePath: String
         let byteCount: Int64
+        let sha256: String
     }
 
     enum StoreError: LocalizedError {
         case incompleteDestination(URL)
         case missingStoreAfterRelocation(URL)
+        case insufficientDiskSpace(required: Int64, available: Int64)
 
         var errorDescription: String? {
             switch self {
@@ -80,16 +83,24 @@ struct PersistenceStoreManager {
                 return "ClipSync found an incomplete persistence migration at \(url.path). No files were deleted."
             case .missingStoreAfterRelocation(let url):
                 return "ClipSync could not create the relocated store at \(url.path). The original store was preserved."
+            case .insufficientDiskSpace(let required, let available):
+                return "ClipSync needs \(required) bytes of free space to protect and migrate clipboard history, but only \(available) bytes are available. No files were changed."
             }
         }
     }
 
     let locations: Locations
     let fileManager: FileManager
+    private let availableCapacity: (URL) throws -> Int64?
 
-    init(locations: Locations, fileManager: FileManager = .default) {
+    init(
+        locations: Locations,
+        fileManager: FileManager = .default,
+        availableCapacity: @escaping (URL) throws -> Int64? = Self.volumeAvailableCapacity
+    ) {
         self.locations = locations
         self.fileManager = fileManager
+        self.availableCapacity = availableCapacity
     }
 
     static func application(fileManager: FileManager = .default) throws -> PersistenceStoreManager {
@@ -214,9 +225,12 @@ struct PersistenceStoreManager {
             "manifest.json"
         )
         if let manifest = readSnapshotManifest(at: manifestURL),
-           manifest.targetSchemaVersion == ClipSyncSchema.currentVersionString {
+           manifest.targetSchemaVersion == ClipSyncSchema.currentVersionString,
+           snapshotMatchesManifest(manifest) {
             return locations.migrationSnapshotDirectory
         }
+
+        try ensureMigrationCapacity(for: storeURL)
 
         try fileManager.createDirectory(
             at: locations.recoveryDirectory,
@@ -299,7 +313,9 @@ struct PersistenceStoreManager {
     private func copyStoreFamily(from sourceStoreURL: URL, to destinationStoreURL: URL) throws {
         try fileManager.copyItem(at: sourceStoreURL, to: destinationStoreURL)
 
-        for suffix in ["-wal", "-shm"] {
+        // SQLite recreates -shm coordination state. Copying it produces an unstable,
+        // unnecessary snapshot file; the database and WAL are the durable store family.
+        for suffix in ["-wal"] {
             let source = URL(fileURLWithPath: sourceStoreURL.path + suffix)
             guard fileManager.fileExists(atPath: source.path) else { continue }
             try fileManager.copyItem(
@@ -355,6 +371,7 @@ struct PersistenceStoreManager {
 
     private func snapshotFiles(in directory: URL) throws -> [SnapshotFile] {
         let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        let baseComponents = directory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         guard let enumerator = fileManager.enumerator(
             at: directory,
             includingPropertiesForKeys: Array(resourceKeys),
@@ -366,15 +383,119 @@ struct PersistenceStoreManager {
         for case let fileURL as URL in enumerator {
             let values = try fileURL.resourceValues(forKeys: resourceKeys)
             guard values.isRegularFile == true else { continue }
-            let relativePath = String(fileURL.path.dropFirst(directory.path.count + 1))
+            let fileComponents = fileURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            guard fileComponents.starts(with: baseComponents) else { continue }
+            let relativePath = fileComponents.dropFirst(baseComponents.count)
+                .joined(separator: "/")
+            guard !relativePath.isEmpty else { continue }
             files.append(
                 SnapshotFile(
                     relativePath: relativePath,
-                    byteCount: Int64(values.fileSize ?? 0)
+                    byteCount: Int64(values.fileSize ?? 0),
+                    sha256: try sha256(of: fileURL)
                 )
             )
         }
         return files.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    private func snapshotMatchesManifest(_ manifest: SnapshotManifest) -> Bool {
+        snapshotValidationIssue(manifest) == nil
+    }
+
+    private func snapshotValidationIssue(_ manifest: SnapshotManifest) -> String? {
+        let storeDirectory = locations.migrationSnapshotDirectory.appendingPathComponent(
+            "Store",
+            isDirectory: true
+        ).standardizedFileURL
+        guard !manifest.files.isEmpty else { return "manifest contains no files" }
+        for expected in manifest.files {
+            let fileURL = storeDirectory.appendingPathComponent(expected.relativePath)
+                .standardizedFileURL
+            guard fileURL.path.hasPrefix(storeDirectory.path + "/") else {
+                return "unsafe snapshot path: \(expected.relativePath)"
+            }
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey]
+            ), values.isRegularFile == true else {
+                return "missing snapshot file: \(expected.relativePath)"
+            }
+            let actualSize = Int64(values.fileSize ?? -1)
+            guard actualSize == expected.byteCount else {
+                return "snapshot size mismatch for \(expected.relativePath): expected \(expected.byteCount), got \(actualSize)"
+            }
+            guard let digest = try? sha256(of: fileURL) else {
+                return "could not hash snapshot file: \(expected.relativePath)"
+            }
+            guard digest == expected.sha256 else {
+                return "snapshot checksum mismatch for \(expected.relativePath)"
+            }
+        }
+        return nil
+    }
+
+    private func ensureMigrationCapacity(for storeURL: URL) throws {
+        guard let available = try availableCapacity(locations.recoveryDirectory) else { return }
+        let sourceBytes = try storeFamilyByteCount(for: storeURL)
+        let reserve: Int64 = 16 * 1_024 * 1_024
+        let (copiesBytes, overflowed) = sourceBytes.multipliedReportingOverflow(by: 2)
+        let (required, reserveOverflowed) = copiesBytes.addingReportingOverflow(reserve)
+        guard !overflowed, !reserveOverflowed, available >= required else {
+            throw StoreError.insufficientDiskSpace(
+                required: overflowed || reserveOverflowed ? Int64.max : required,
+                available: available
+            )
+        }
+    }
+
+    private func storeFamilyByteCount(for storeURL: URL) throws -> Int64 {
+        var total: Int64 = 0
+        let urls = [
+            storeURL,
+            URL(fileURLWithPath: storeURL.path + "-wal"),
+            supportDirectory(for: storeURL),
+        ]
+        for url in urls where fileManager.fileExists(atPath: url.path) {
+            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if values.isDirectory == true {
+                guard let enumerator = fileManager.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
+                ) else { continue }
+                for case let fileURL as URL in enumerator {
+                    let fileValues = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    guard fileValues.isRegularFile == true else { continue }
+                    total = try adding(Int64(fileValues.fileSize ?? 0), to: total)
+                }
+            } else {
+                total = try adding(Int64(values.fileSize ?? 0), to: total)
+            }
+        }
+        return total
+    }
+
+    private func adding(_ value: Int64, to total: Int64) throws -> Int64 {
+        let (sum, overflowed) = total.addingReportingOverflow(value)
+        guard !overflowed else {
+            throw StoreError.insufficientDiskSpace(required: Int64.max, available: 0)
+        }
+        return sum
+    }
+
+    private func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func volumeAvailableCapacity(at url: URL) throws -> Int64? {
+        try url.deletingLastPathComponent()
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage
     }
 
     private func supportDirectory(for storeURL: URL) -> URL {

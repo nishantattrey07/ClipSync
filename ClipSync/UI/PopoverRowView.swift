@@ -136,7 +136,7 @@ struct PopoverRowView: View {
             
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.preview)
-                    .font(.system(size: 13))
+                    .font(.callout)
                     .lineLimit(2)
                     .foregroundColor(.primary)
                     .help(item.clipboardKind == .text ? cachedFullText : "")
@@ -148,13 +148,13 @@ struct PopoverRowView: View {
                 
                 HStack {
                     Text(ClipboardDateFormatting.rowTime(item.timestamp))
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundColor(.secondary)
                         .help(ClipboardDateFormatting.fullUTC(item.timestamp))
                         
                     if item.rtfData != nil {
                         Text("RTF")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.caption2.weight(.medium))
                             .foregroundColor(.orange)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)

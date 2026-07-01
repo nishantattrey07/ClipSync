@@ -169,7 +169,7 @@ public struct PopoverContentView: View {
                         .foregroundColor(.secondary)
                     TextField("Search clipboard...", text: $searchText)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(.callout)
                         .accessibilityLabel("Search clipboard")
                     if !searchText.isEmpty {
                         Button(action: { searchText = "" }) {
@@ -268,7 +268,7 @@ public struct PopoverContentView: View {
 
     private func dayHeader(_ date: Date) -> some View {
         Text(ClipboardDateFormatting.sectionTitle(date))
-            .font(.system(size: 10, weight: .semibold))
+            .font(.caption2.weight(.semibold))
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 2)
@@ -354,7 +354,7 @@ public struct PopoverContentView: View {
                                 .font(.caption)
                                 .fontWeight(.medium)
                             Text(presentation.detail)
-                                .font(.system(size: 9))
+                                .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .lineLimit(2)
                         }

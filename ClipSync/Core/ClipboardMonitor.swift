@@ -12,7 +12,6 @@ public final class ClipboardMonitor: ObservableObject {
     @Published public var lastChangeCount: Int = 0
     private var monitorTask: Task<Void, Never>?
     private var processingTask: Task<Void, Never>?
-    private var suppressNextChange = false
     public var onClipboardChanged: ((ClipboardContent) -> Void)?
     
     private let pasteboard = NSPasteboard.general
@@ -49,11 +48,6 @@ public final class ClipboardMonitor: ObservableObject {
         AppLogger.shared.debug("Change detected! Old: \(lastChangeCount), New: \(currentCount)", category: .clipboard)
         lastChangeCount = currentCount
         
-        if suppressNextChange {
-            suppressNextChange = false
-            return
-        }
-        
         let snapshot = ContentProcessor.captureClipboard(pasteboard)
         processingTask?.cancel()
         processingTask = Task { [weak self] in
@@ -70,8 +64,6 @@ public final class ClipboardMonitor: ObservableObject {
     }
     
     public func writeToClipboard(_ content: ClipboardContent) {
-        suppressNextChange = true
-        defer { suppressNextChange = false }
         pasteboard.clearContents()
         switch content {
         case .text(let string, let rtfData):

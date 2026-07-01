@@ -41,7 +41,10 @@ create table public.clipboard_items (
     kind text not null check (kind in ('text', 'image')),
     payload_version smallint not null default 1 check (payload_version > 0),
     ciphertext text check (ciphertext is null or octet_length(ciphertext) <= 6700000),
-    image_path text check (image_path is null or octet_length(image_path) <= 512),
+    image_path text check (
+        image_path is null
+        or image_path ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]enc$'
+    ),
     thumbnail_ciphertext text
         check (thumbnail_ciphertext is null or octet_length(thumbnail_ciphertext) <= 2000000),
     mime_type text check (mime_type is null or octet_length(mime_type) <= 255),
@@ -194,6 +197,10 @@ begin
     end if;
     if p_payload_version is null or p_payload_version <= 0 then
         raise exception 'Invalid payload version' using errcode = '22023';
+    end if;
+    if p_image_path is not null
+       and p_image_path !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]enc$' then
+        raise exception 'Invalid image path' using errcode = '22023';
     end if;
 
     select exists (

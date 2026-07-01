@@ -103,7 +103,7 @@ struct CloudSharedTabView: View {
                         }
                     } header: {
                         Text(ClipboardDateFormatting.sectionTitle(group.id))
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundColor(.secondary)
                             .padding(.top, 8)
                             .padding(.bottom, 3)
@@ -114,7 +114,7 @@ struct CloudSharedTabView: View {
                 if store.hasMore && !store.isLoading {
                     Button(action: { loadMore() }) {
                         Label("Load More", systemImage: "arrow.down.circle")
-                            .font(.system(size: 12))
+                            .font(.caption)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                     }
@@ -229,7 +229,7 @@ struct CloudRowView: View {
             
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.preview)
-                    .font(.system(size: 13))
+                    .font(.callout)
                     .lineLimit(2)
                     .foregroundColor(.primary)
 
@@ -243,13 +243,13 @@ struct CloudRowView: View {
                 
                 HStack {
                     Text(ClipboardDateFormatting.rowTime(item.timestamp))
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundColor(.secondary)
                         .help(ClipboardDateFormatting.fullUTC(item.timestamp))
                     
                     // Device label
                     Text(directory.displayName(for: item.deviceId))
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundColor(.cyan)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
@@ -346,7 +346,7 @@ struct CloudRowView: View {
             Image(systemName: failureIcon(failure))
                 .foregroundColor(failureColor(failure))
             Text(failure.message)
-                .font(.system(size: 9))
+                .font(.caption2)
                 .foregroundColor(failureColor(failure))
                 .lineLimit(2)
             Spacer()

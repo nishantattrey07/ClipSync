@@ -27,6 +27,9 @@ public final class AppLogger {
     private let dateFormatter: DateFormatter
     private let queue = DispatchQueue(label: "com.clipsync.logger", qos: .utility)
     private let osLogs: [String: OSLog]
+    private var flushTimer: DispatchSourceTimer?
+    private var pendingWriteCount = 0
+    private let maximumBufferedLines = 50
     
     private init() {
         dateFormatter = DateFormatter()
@@ -61,12 +64,24 @@ public final class AppLogger {
         
         fileHandle = FileHandle(forWritingAtPath: logFileURL.path)
         fileHandle?.seekToEndOfFile()
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            self?.flushLogFile(force: true)
+        }
+        timer.resume()
+        flushTimer = timer
         
         info("Logger initialized. Log file: \(logFileURL.path)", category: .general)
     }
     
     deinit {
-        fileHandle?.closeFile()
+        flushTimer?.cancel()
+        queue.sync {
+            flushLogFile(force: true)
+            fileHandle?.closeFile()
+        }
     }
     
     // MARK: - Public API
@@ -121,7 +136,15 @@ public final class AppLogger {
             let line = "[\(timestamp)] [\(levelCopy)] [\(categoryCopy)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
             self.fileHandle?.write(data)
-            self.fileHandle?.synchronizeFile()
+            self.pendingWriteCount += 1
+            self.flushLogFile(force: false)
         }
+    }
+
+    private func flushLogFile(force: Bool) {
+        guard pendingWriteCount > 0,
+              force || pendingWriteCount >= maximumBufferedLines else { return }
+        fileHandle?.synchronizeFile()
+        pendingWriteCount = 0
     }
 }

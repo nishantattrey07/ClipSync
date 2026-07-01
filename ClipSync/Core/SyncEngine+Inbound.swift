@@ -36,7 +36,11 @@ extension SyncEngine {
                         || existingFailure.failureKind == .incompatible {
                         publishFailure(existingFailure)
                         if existingFailure.acknowledgedAt != nil {
-                            saveCursor(for: item)
+                            guard saveCursor(for: item) else {
+                                throw InboundSyncError.cursorPersistenceFailed
+                            }
+                            try inboundJournal.remove(id: item.id)
+                            sharedStore.clearInboundFailure(id: item.id)
                             cursor = SyncCursor(
                                 channelId: item.channelId,
                                 createdAt: item.createdAt,
@@ -204,8 +208,31 @@ extension SyncEngine {
     }
 
     func publishJournalFailures(channelId: String) {
+        removeAcknowledgedEntriesCoveredByCursor(channelId: channelId)
         for entry in inboundJournal.pending(channelId: channelId) where entry.failureKind != nil {
             publishFailure(entry)
+        }
+    }
+
+    func removeAcknowledgedEntriesCoveredByCursor(channelId: String) {
+        guard let cursor = cursorStore.load(channelId: channelId) else { return }
+        for entry in inboundJournal.pending(channelId: channelId)
+        where entry.acknowledgedAt != nil
+            && !CatchUpManager.isNewer(
+                timestamp: entry.record.createdAt,
+                id: entry.record.id,
+                than: cursor
+            ) {
+            do {
+                try inboundJournal.remove(id: entry.record.id)
+                sharedStore.clearInboundFailure(id: entry.record.id)
+            } catch {
+                AppLogger.shared.error(
+                    "Failed to remove an acknowledged inbound journal entry",
+                    category: .database,
+                    error: error
+                )
+            }
         }
     }
 

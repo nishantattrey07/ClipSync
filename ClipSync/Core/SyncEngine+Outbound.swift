@@ -162,7 +162,15 @@ extension SyncEngine {
             guard let fresh = fetchLocalItem(id: id, context: context) else { return }
             guard applyTransition(.uploadSucceeded, to: fresh) else { return }
             clearPreparedUpload(fresh)
-            saveContext(context, message: "Failed to mark queued item as synced")
+            guard saveContext(context, message: "Failed to mark queued item as synced") else {
+                // Preserve the last durable uploading state and prepared bytes. Startup
+                // recovery can retry the same idempotent cloud item UUID safely.
+                context.rollback()
+                syncStatus = .error(
+                    "The cloud upload completed, but its local state could not be saved. Restart ClipSync to recover it safely."
+                )
+                return
+            }
         } catch {
             guard let fresh = fetchLocalItem(id: id, context: context) else { return }
             if Task.isCancelled {

@@ -3,8 +3,15 @@ import Foundation
 @MainActor
 public final class CatchUpManager {
     static let pageSize = 50
+    private let repository: any CatchUpRepositoryProtocol
 
-    public init() {}
+    public convenience init() {
+        self.init(repository: ClipboardRepository.shared)
+    }
+
+    init(repository: any CatchUpRepositoryProtocol) {
+        self.repository = repository
+    }
 
     /// Returns the next oldest-first page after the durable cursor. A nil cursor
     /// starts at the oldest available cloud row, enabling a complete first sync.
@@ -12,7 +19,7 @@ public final class CatchUpManager {
         channelId: String,
         after cursor: SyncCursor?
     ) async throws -> [ClipboardItemRecord] {
-        let records = try await ClipboardRepository.shared.fetchCloudItemsAfter(
+        let records = try await repository.fetchCloudItemsAfter(
             channelId: channelId,
             limit: Self.pageSize,
             afterTimestampMicroseconds: cursor?.createdAtMicroseconds,

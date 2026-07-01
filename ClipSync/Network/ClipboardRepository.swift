@@ -1,6 +1,68 @@
 import Foundation
 import Supabase
 
+enum ClipboardRepositoryContract {
+    struct RegisterDeviceParameters: Encodable {
+        let p_channel_id: String
+        let p_device_id: UUID
+        let p_profile_ciphertext: String
+        let p_profile_version: Int16
+        let p_device_secret: String
+    }
+
+    struct ChannelParameters: Encodable {
+        let p_channel_id: String
+    }
+
+    struct InsertItemParameters: Encodable {
+        let p_id: UUID
+        let p_channel_id: String
+        let p_device_id: UUID
+        let p_device_secret: String
+        let p_kind: String
+        let p_payload_version: Int16
+        let p_ciphertext: String?
+        let p_image_path: String?
+        let p_thumbnail_ciphertext: String?
+        let p_mime_type: String?
+    }
+
+    struct FetchPageParameters: Encodable {
+        let p_channel_id: String
+        let p_limit: Int
+        let p_before_timestamp: String?
+        let p_before_id: UUID?
+        let p_device_id: UUID?
+    }
+
+    struct FetchAfterParameters: Encodable {
+        let p_channel_id: String
+        let p_limit: Int
+        let p_after_timestamp: String?
+        let p_after_id: UUID?
+    }
+
+    struct InsertItemResponse: Decodable {
+        let status: String
+    }
+
+    static func decodeItems(_ data: Data) throws -> [ClipboardItemRecord] {
+        try JSONDecoder().decode([ClipboardItemRecord].self, from: data)
+    }
+
+    static func decodeDevices(_ data: Data) throws -> [ClipboardDeviceRecord] {
+        try JSONDecoder().decode([ClipboardDeviceRecord].self, from: data)
+    }
+
+    static func decodeInsertResult(_ data: Data) throws -> ClipboardInsertResult {
+        let response = try JSONDecoder().decode(InsertItemResponse.self, from: data)
+        guard let result = ClipboardInsertResult(rawValue: response.status) else {
+            throw ClipboardRepositoryError.invalidInsertResult(response.status)
+        }
+        return result
+    }
+}
+
 protocol ClipboardRepositoryProtocol: AnyObject {
     func fetchCloudItems(
         channelId: String,
@@ -11,6 +73,15 @@ protocol ClipboardRepositoryProtocol: AnyObject {
     ) async throws -> [ClipboardItemRecord]
 
     func downloadImage(path: String) async throws -> Data
+}
+
+protocol CatchUpRepositoryProtocol: AnyObject {
+    func fetchCloudItemsAfter(
+        channelId: String,
+        limit: Int,
+        afterTimestampMicroseconds: Int64?,
+        afterId: UUID?
+    ) async throws -> [ClipboardItemRecord]
 }
 
 protocol OutboundClipboardRepositoryProtocol: AnyObject {
@@ -30,7 +101,7 @@ protocol OutboundClipboardRepositoryProtocol: AnyObject {
     func uploadImage(id: UUID, data: Data) async throws -> String
 }
 
-public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundClipboardRepositoryProtocol {
+public final class ClipboardRepository: ClipboardRepositoryProtocol, CatchUpRepositoryProtocol, OutboundClipboardRepositoryProtocol {
     public static let shared = ClipboardRepository()
 
     private func getClient() throws -> SupabaseClient {
@@ -49,17 +120,9 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
         profileVersion: Int16,
         deviceSecret: String
     ) async throws -> ClipboardDeviceRecord {
-        struct Params: Encodable {
-            let p_channel_id: String
-            let p_device_id: UUID
-            let p_profile_ciphertext: String
-            let p_profile_version: Int16
-            let p_device_secret: String
-        }
-
         try await getClient().rpc(
             "register_clipboard_device",
-            params: Params(
+            params: ClipboardRepositoryContract.RegisterDeviceParameters(
                 p_channel_id: channelId,
                 p_device_id: deviceId,
                 p_profile_ciphertext: encryptedProfile,
@@ -76,12 +139,11 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
     }
 
     public func fetchDevices(channelId: String) async throws -> [ClipboardDeviceRecord] {
-        struct Params: Encodable { let p_channel_id: String }
         let response = try await getClient().rpc(
             "get_clipboard_devices",
-            params: Params(p_channel_id: channelId)
+            params: ClipboardRepositoryContract.ChannelParameters(p_channel_id: channelId)
         ).execute()
-        return try JSONDecoder().decode([ClipboardDeviceRecord].self, from: response.data)
+        return try ClipboardRepositoryContract.decodeDevices(response.data)
     }
 
     public func insertClipboardItem(
@@ -96,22 +158,12 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
         thumbnailCiphertext: String?,
         mimeType: String?
     ) async throws -> ClipboardInsertResult {
-        struct Params: Encodable {
-            let p_id: UUID
-            let p_channel_id: String
-            let p_device_id: UUID
-            let p_device_secret: String
-            let p_kind: String
-            let p_payload_version: Int16
-            let p_ciphertext: String?
-            let p_image_path: String?
-            let p_thumbnail_ciphertext: String?
-            let p_mime_type: String?
+        if let imagePath {
+            try ClipboardStoragePath.validate(imagePath)
         }
-
         let response = try await getClient().rpc(
             "insert_clipboard_item",
-            params: Params(
+            params: ClipboardRepositoryContract.InsertItemParameters(
                 p_id: id,
                 p_channel_id: channelId,
                 p_device_id: deviceId,
@@ -124,11 +176,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
                 p_mime_type: mimeType
             )
         ).execute()
-        let result = try JSONDecoder().decode(InsertClipboardResponse.self, from: response.data)
-        guard let status = ClipboardInsertResult(rawValue: result.status) else {
-            throw ClipboardRepositoryError.invalidInsertResult(result.status)
-        }
-        return status
+        return try ClipboardRepositoryContract.decodeInsertResult(response.data)
     }
 
     public func fetchCloudItems(
@@ -138,17 +186,9 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
         beforeId: UUID? = nil,
         deviceId: UUID? = nil
     ) async throws -> [ClipboardItemRecord] {
-        struct Params: Encodable {
-            let p_channel_id: String
-            let p_limit: Int
-            let p_before_timestamp: String?
-            let p_before_id: UUID?
-            let p_device_id: UUID?
-        }
-
         let response = try await getClient().rpc(
             "get_clipboard_items_paginated",
-            params: Params(
+            params: ClipboardRepositoryContract.FetchPageParameters(
                 p_channel_id: channelId,
                 p_limit: limit,
                 p_before_timestamp: beforeTimestampMicroseconds.map(ServerDate.encode),
@@ -156,7 +196,7 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
                 p_device_id: deviceId
             )
         ).execute()
-        return try JSONDecoder().decode([ClipboardItemRecord].self, from: response.data)
+        return try ClipboardRepositoryContract.decodeItems(response.data)
     }
 
     public func fetchCloudItemsAfter(
@@ -165,27 +205,20 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
         afterTimestampMicroseconds: Int64? = nil,
         afterId: UUID? = nil
     ) async throws -> [ClipboardItemRecord] {
-        struct Params: Encodable {
-            let p_channel_id: String
-            let p_limit: Int
-            let p_after_timestamp: String?
-            let p_after_id: UUID?
-        }
-
         let response = try await getClient().rpc(
             "get_clipboard_items_after",
-            params: Params(
+            params: ClipboardRepositoryContract.FetchAfterParameters(
                 p_channel_id: channelId,
                 p_limit: limit,
                 p_after_timestamp: afterTimestampMicroseconds.map(ServerDate.encode),
                 p_after_id: afterId
             )
         ).execute()
-        return try JSONDecoder().decode([ClipboardItemRecord].self, from: response.data)
+        return try ClipboardRepositoryContract.decodeItems(response.data)
     }
 
     public func uploadImage(id: UUID, data: Data) async throws -> String {
-        let path = "\(id.uuidString).enc"
+        let path = ClipboardStoragePath.make(for: id)
         do {
             _ = try await getClient().storage
                 .from("clipboard-images")
@@ -207,7 +240,8 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
     }
 
     public func downloadImage(path: String) async throws -> Data {
-        try await getClient().storage
+        try ClipboardStoragePath.validate(path)
+        return try await getClient().storage
             .from("clipboard-images")
             .download(path: path)
     }
@@ -220,8 +254,20 @@ public final class ClipboardRepository: ClipboardRepositoryProtocol, OutboundCli
     }
 }
 
-private struct InsertClipboardResponse: Decodable {
-    let status: String
+enum ClipboardStoragePath {
+    static func make(for id: UUID) -> String {
+        "\(id.uuidString).enc"
+    }
+
+    static func validate(_ path: String) throws {
+        guard path.hasSuffix(".enc"),
+              path.count == 40,
+              !path.contains("/"),
+              !path.contains("\\"),
+              UUID(uuidString: String(path.dropLast(4))) != nil else {
+            throw ClipboardRepositoryError.invalidStoragePath(path)
+        }
+    }
 }
 
 public enum ClipboardInsertResult: String {
@@ -372,6 +418,7 @@ public enum ClipboardRepositoryError: LocalizedError {
     case invalidInsertResult(String)
     case storageObjectCollision(String)
     case invalidUploadPayload
+    case invalidStoragePath(String)
 
     public var errorDescription: String? {
         switch self {
@@ -383,6 +430,8 @@ public enum ClipboardRepositoryError: LocalizedError {
             return "The existing encrypted image at \(path) does not match this clipboard item."
         case .invalidUploadPayload:
             return "The encrypted upload payload could not be prepared."
+        case .invalidStoragePath:
+            return "The encrypted image path returned by the server is invalid."
         }
     }
 }

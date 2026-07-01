@@ -203,14 +203,17 @@ extension SyncEngine {
         }
     }
 
-    func saveCursor(for item: ClipboardItemRecord) {
+    @discardableResult
+    func saveCursor(for item: ClipboardItemRecord) -> Bool {
         if let current = cursorStore.load(channelId: item.channelId),
            !CatchUpManager.isNewer(timestamp: item.createdAt, id: item.id, than: current) {
-            return
+            return true
         }
-        cursorStore.save(
-            SyncCursor(channelId: item.channelId, createdAt: item.createdAt, id: item.id)
-        )
+        let cursor = SyncCursor(channelId: item.channelId, createdAt: item.createdAt, id: item.id)
+        cursorStore.save(cursor)
+        guard let persisted = cursorStore.load(channelId: item.channelId) else { return false }
+        return persisted.channelId == cursor.channelId
+            && !CatchUpManager.isNewer(timestamp: item.createdAt, id: item.id, than: persisted)
     }
 
     nonisolated static func stableContentHash(_ data: Data) -> String {

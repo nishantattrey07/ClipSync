@@ -192,12 +192,14 @@ enum InboundSyncError: LocalizedError {
     case localPersistenceFailed
     case permanentFailureRequiresAcknowledgement
     case retryScheduled(Date)
+    case cursorPersistenceFailed
 
     var failureKind: InboundItemJournal.FailureKind {
         switch self {
         case .unsupportedKind, .unsupportedPayloadVersion: .incompatible
         case .invalidTextPayload, .invalidImagePayload, .missingImagePath, .corruptPayload: .corrupt
-        case .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled: .retryable
+        case .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled,
+             .cursorPersistenceFailed: .retryable
         }
     }
 
@@ -212,6 +214,7 @@ enum InboundSyncError: LocalizedError {
         case .localPersistenceFailed: "The incoming clipboard item could not be saved locally."
         case .permanentFailureRequiresAcknowledgement: "A corrupt or incompatible clipboard item requires acknowledgement before catch-up can continue."
         case .retryScheduled(let date): "The incoming clipboard item is scheduled to retry at \(date.formatted())."
+        case .cursorPersistenceFailed: "ClipSync could not durably advance the inbound sync cursor."
         }
     }
 }

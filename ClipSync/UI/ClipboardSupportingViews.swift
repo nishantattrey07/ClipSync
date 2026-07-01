@@ -50,12 +50,12 @@ struct URLPreviewView: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(metadata?.title ?? url.host(percentEncoded: false) ?? url.absoluteString)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundColor(.primary)
                         .lineLimit(1)
 
                     Text(metadata?.host ?? url.host(percentEncoded: false) ?? url.absoluteString)
-                        .font(.system(size: 9))
+                        .font(.caption2)
                         .foregroundColor(.blue)
                         .lineLimit(1)
                 }

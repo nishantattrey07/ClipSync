@@ -9,9 +9,10 @@ import os.log
 ///   AppLogger.shared.error("Upload failed", category: .sync, error: someError)
 public final class AppLogger {
     public static let shared = AppLogger()
+    private static let defaultSubsystem = Bundle.main.bundleIdentifier ?? "com.nishantattrey.ClipSync"
     
     /// Log categories for filtering
-    public enum Category: String {
+    public enum Category: String, CaseIterable {
         case clipboard  = "Clipboard"
         case sync       = "Sync"
         case database   = "Database"
@@ -20,16 +21,21 @@ public final class AppLogger {
         case general    = "General"
     }
     
-    private let subsystem = Bundle.main.bundleIdentifier ?? "com.nishantattrey.ClipSync"
+    private let subsystem = AppLogger.defaultSubsystem
     private let logFileURL: URL
     private let fileHandle: FileHandle?
     private let dateFormatter: DateFormatter
     private let queue = DispatchQueue(label: "com.clipsync.logger", qos: .utility)
-    private var osLogs: [String: OSLog] = [:]
+    private let osLogs: [String: OSLog]
     
     private init() {
         dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        osLogs = Dictionary(
+            uniqueKeysWithValues: Category.allCases.map { category in
+                (category.rawValue, OSLog(subsystem: AppLogger.defaultSubsystem, category: category.rawValue))
+            }
+        )
         
         // Create log directory
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
@@ -92,14 +98,8 @@ public final class AppLogger {
     private func log(level: String, message: String, category: Category) {
         // Write to Apple Unified Logging (shows in Console.app & `log` CLI)
         // This is thread-safe — OSLog is designed for concurrent access.
-        let osLog: OSLog
-        if let cached = osLogs[category.rawValue] {
-            osLog = cached
-        } else {
-            let newLog = OSLog(subsystem: subsystem, category: category.rawValue)
-            osLogs[category.rawValue] = newLog
-            osLog = newLog
-        }
+        let osLog = osLogs[category.rawValue]
+            ?? OSLog(subsystem: subsystem, category: category.rawValue)
         switch level {
         case "ERROR":
             os_log(.error, log: osLog, "%{public}@", message)

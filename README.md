@@ -1,8 +1,8 @@
 # ClipSync
 
-ClipSync is a secure, end-to-end encrypted, multi-device clipboard synchronization tool for macOS built natively with SwiftUI. 
+ClipSync is an experimental, open-source clipboard synchronization tool for personal macOS devices. It encrypts clipboard payloads before relaying and storing them through a Supabase project that you control.
 
-Instead of relying on accounts or sign-ups, ClipSync uses zero-knowledge architecture. By entering the same secret password on multiple devices, they automatically form a secure peer-to-peer syncing network using Supabase Realtime, with military-grade encryption ensuring your data is completely unreadable to anyone else—even the database.
+ClipSync is accountless and optimized for one person or a small trusted group using a dedicated Supabase project. It is not a hostile multi-tenant service: anyone who obtains the project's URL and publishable key can enumerate encrypted rows and metadata and can abuse permitted Storage operations. Use a generated channel secret, keep project credentials private, and review the security boundaries below before deployment.
 
 
 
@@ -13,10 +13,10 @@ Instead of relying on accounts or sign-ups, ClipSync uses zero-knowledge archite
 &nbsp;
 ## Features
 
-- **Production-Grade Reliability**: Fully rewritten boundary-driven architecture separating local clipboard monitoring from remote synchronization.
+- **Personal Self-Hosting**: Connect a dedicated Supabase project without maintaining ClipSync user accounts or an SMTP server.
 - **Manual & Auto Sync Modes**: Choose to either automatically upload clipboard items or strictly manual sync by clicking the cloud icon.
 - **End-to-End Encrypted**: Uses Argon2 for key derivation and AES-GCM for payload encryption.
-- **Accountless & Zero-Knowledge**: No sign-ups required. Your secret password generates your database channel and encryption keys mathematically.
+- **Accountless Channels**: Devices using the same secret derive the same channel identifier and encryption keys.
 - **Strict Data State Management**: Built-in state machine for robust failure retries (`local`, `syncing`, `synced`, `failed`).
 - **Always-On Background Architecture**: Bypasses macOS "App Nap" using a resilient background `Task` loop, guaranteeing clipboard polling never sleeps when minimized.
 - **Memory Efficient**: Limits local history to 200 items and leverages SwiftData's external storage (`@Attribute(.externalStorage)`) to persist image data to disk, minimizing runtime memory footprint (typically sits around ~100MB regardless of image count). Thumbnails are generated for smooth scrolling.
@@ -26,13 +26,26 @@ Instead of relying on accounts or sign-ups, ClipSync uses zero-knowledge archite
 
 ## How Security Works
 
-ClipSync is built on the principle that the server should know *nothing* about your data or who is communicating.
+ClipSync encrypts clipboard payloads locally, but Supabase still mediates communication and observes metadata. It is not peer-to-peer.
 
 1. **Key Derivation:** Your secret password is fed into `Argon2id` (a memory-hard hashing function) to derive a strong Master Key.
 2. **Channel Generation:** The Master Key is used via HKDF to generate a deterministic 64-character `channel_id`. Devices with the same password generate the exact same channel ID.
 3. **Payload Encryption:** The actual clipboard contents (text or image data) are encrypted locally using AES-256-GCM before ever leaving your device.
-4. **Data Transmission:** The encrypted blob is sent to Supabase. The server only sees encrypted gibberish assigned to an anonymous channel ID.
+4. **Data Transmission:** Ciphertext is sent to Supabase together with channel/device identifiers, timestamps, item kind, MIME type, sizes, and Storage paths.
 5. **Decryption:** Other devices in the channel receive the encrypted blob and decrypt it locally using their locally-derived AES key.
+
+### Security Boundary
+
+- Clipboard text and image payloads are encrypted before upload to Supabase.
+- Local clipboard history contains plaintext or image data in the macOS user's SwiftData store. Protect the Mac account and disk accordingly.
+- The Supabase URL and publishable key are client configuration, not authorization secrets. If they leak, an attacker can collect ciphertext/metadata and upload objects allowed by the current policies.
+- Current database read policies intentionally permit clients holding the project URL and publishable key to enumerate encrypted rows and visible metadata. End-to-end encryption, a strong channel secret, and a dedicated personal project are the confidentiality boundary; this design is not suitable for hostile multi-tenant deployment.
+- Storage access is bucket-wide for the `clipboard-images` bucket. Removing an item locally does not guarantee deletion of its encrypted cloud object, and leaked project configuration can permit Storage abuse. Empty the bucket through Supabase when cloud deletion is required.
+- A weak custom channel secret can be tested offline against collected ciphertext. The generated 256-bit secret is the recommended setup path.
+- Every device sharing a channel secret can decrypt that channel's history. There is currently no member revocation or per-user authorization.
+- Use one dedicated Supabase project per person or trusted group. A VPN or firewall around a self-hosted deployment provides a stronger accountless boundary.
+
+The deferred organization authorization design is documented in [`SELF_HOSTED_AUTHORIZATION_ARCHITECTURE.md`](SELF_HOSTED_AUTHORIZATION_ARCHITECTURE.md). It is not part of the current personal-use release.
 
 ---
 
@@ -44,61 +57,31 @@ ClipSync is built on the principle that the server should know *nothing* about y
 - A [Supabase](https://supabase.com) Project
 
 ### 1. Database Setup (Supabase)
-Create a new Supabase project and run the following SQL snippet in the SQL Editor to set up the necessary table and Realtime configurations:
+Run the canonical [`database_setup.sql`](ClipSync/Resources/database_setup.sql) in Supabase SQL Editor.
 
-```sql
-drop table if exists public.clipboard_items cascade;
+This release uses a fresh, intentionally incompatible cloud schema. For an upgrade:
 
-create table public.clipboard_items (
-    id uuid primary key,
-    device_id text not null,
-    channel_id text not null,
-    kind text not null,
-    content text,
-    ciphertext text,
-    image_url text,
-    metadata text,
-    iv text,
-    salt text,
-    created_at timestamp with time zone default timezone('utc'::text, now()) not null
-);
+1. Quit every old ClipSync client.
+2. Empty the `clipboard-images` bucket in Supabase Storage.
+3. Run `database_setup.sql`.
+4. Install the new build on every device and reconnect each installation.
 
-alter publication supabase_realtime add table public.clipboard_items;
-
-create or replace function public.get_clipboard_items(p_channel_id text, p_limit int default 50, p_after_id uuid default null)
-returns setof public.clipboard_items
-language sql
-security definer
-as $$
-  select * from public.clipboard_items
-  where channel_id = p_channel_id
-  and (p_after_id is null or created_at > (select created_at from public.clipboard_items where id = p_after_id))
-  order by created_at desc
-  limit p_limit;
-$$;
-
-create or replace function public.insert_clipboard_item(
-  p_id uuid, p_channel_id text, p_device_id text, p_kind text,
-  p_ciphertext text default null, p_image_url text default null, p_metadata text default null, p_iv text default null, p_salt text default null
-)
-returns void
-language sql
-security definer
-as $$
-  insert into public.clipboard_items (id, channel_id, device_id, kind, ciphertext, image_url, metadata, iv, salt)
-  values (p_id, p_channel_id, p_device_id, p_kind, p_ciphertext, p_image_url, p_metadata, p_iv, p_salt);
-$$;
-
-insert into storage.buckets (id, name, public) values ('clipboard-images', 'clipboard-images', false) on conflict do nothing;
-create policy "Allow all access to clipboard-images" on storage.objects for all using ( bucket_id = 'clipboard-images' );
-```
+Local clipboard history is not removed by this cloud reset.
 
 ### 2. Build & Run
 1. Clone this repository and open `ClipSync.xcodeproj` in Xcode.
 2. Build and Run the app (`Cmd + R`).
 3. Click the ClipSync icon in your macOS Menu Bar.
-4. Enter your Supabase URL, Anon Key, and a strong secret password.
+4. Enter your Supabase URL and publishable key. Use the generated E2E secret for a new channel, or paste the same secret from an existing device.
 5. Hit **Connect** and start copying!
+
+### Personal Deployment Checklist
+
+- Use a dedicated Supabase project rather than sharing one with unrelated applications.
+- Keep the generated channel secret and project configuration out of screenshots, logs, and public issue reports.
+- Configure project budget alerts or self-hosted disk monitoring. Per-object limits do not prevent total Storage abuse after credential leakage.
+- Rotate to a fresh project/channel after suspected project-key or channel-secret exposure.
+- Consider restricting a self-hosted Supabase deployment to your private network or VPN.
 
 ---
 
@@ -118,6 +101,12 @@ create policy "Allow all access to clipboard-images" on storage.objects for all 
 - **Backend / Realtime Sync:** [Supabase](https://supabase.com) & PostgreSQL
 - **Cryptography:** CryptoKit & [Argon2Swift](https://github.com/tmthecoder/Argon2Swift)
 
+## Project Policies
+
+- [Security policy](SECURITY.md)
+- [Contributing guide](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [MIT License](LICENSE)
+
 ---
-
-

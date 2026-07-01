@@ -2,6 +2,7 @@ import Foundation
 
 /// Durable handoff between Realtime delivery and local clipboard persistence.
 /// Records remain here until their payload has been saved to SwiftData.
+@MainActor
 final class InboundItemJournal {
     enum FailureKind: String, Codable, Equatable {
         case retryable

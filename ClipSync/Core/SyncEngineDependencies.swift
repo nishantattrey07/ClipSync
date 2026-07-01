@@ -84,12 +84,14 @@ protocol AppStateProviding: AnyObject {
 
 extension AppState: AppStateProviding {}
 
+@MainActor
 protocol PreferencesProviding: AnyObject {
     var autoSyncEnabled: Bool { get }
 }
 
 extension Preferences: PreferencesProviding {}
 
+@MainActor
 protocol SyncCursorStoring: AnyObject {
     func save(_ cursor: SyncCursor)
     func load(channelId: String) -> SyncCursor?

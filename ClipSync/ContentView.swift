@@ -60,7 +60,7 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(connectionColor)
+                            .fill(connectionPresentation.color)
                             .frame(width: 8, height: 8)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 1) {
@@ -114,16 +114,6 @@ struct ContentView: View {
             DataSettingsView(syncEngine: syncEngine)
         case .help:
             InstructionsView()
-        }
-    }
-
-    private var connectionColor: Color {
-        switch connectionPresentation {
-        case .live: .green
-        case .connecting, .validating: .blue
-        case .reconnecting, .degraded: .orange
-        case .notConfigured: .secondary
-        case .actionRequired, .configurationError: .red
         }
     }
 

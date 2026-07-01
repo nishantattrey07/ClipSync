@@ -320,8 +320,8 @@ public struct ConnectionSettingsView: View {
     private var connectionStatus: some View {
         SettingsSection("Status") {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: statusIcon)
-                    .foregroundStyle(statusColor)
+                Image(systemName: presentation.icon)
+                    .foregroundStyle(presentation.color)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(presentation.title).fontWeight(.medium)
@@ -391,27 +391,6 @@ public struct ConnectionSettingsView: View {
     private var isDegraded: Bool {
         if case .degraded = presentation { return true }
         return false
-    }
-
-    private var statusColor: Color {
-        switch presentation {
-        case .live: .green
-        case .connecting, .validating: .blue
-        case .reconnecting, .degraded: .orange
-        case .notConfigured: .secondary
-        case .actionRequired, .configurationError: .red
-        }
-    }
-
-    private var statusIcon: String {
-        switch presentation {
-        case .live: "checkmark.circle.fill"
-        case .connecting, .validating: "arrow.triangle.2.circlepath"
-        case .reconnecting: "wifi.exclamationmark"
-        case .degraded: "exclamationmark.triangle.fill"
-        case .notConfigured: "icloud.slash"
-        case .actionRequired, .configurationError: "xmark.octagon.fill"
-        }
     }
 
     private func retryConnection() {

@@ -85,6 +85,27 @@ enum ConnectionPresentation: Equatable {
         default: return false
         }
     }
+
+    var color: Color {
+        switch self {
+        case .live: return .green
+        case .connecting, .validating: return .blue
+        case .reconnecting, .degraded: return .orange
+        case .notConfigured: return .secondary
+        case .actionRequired, .configurationError: return .red
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .live: return "checkmark.circle.fill"
+        case .connecting, .validating: return "arrow.triangle.2.circlepath"
+        case .reconnecting: return "wifi.exclamationmark"
+        case .degraded: return "exclamationmark.triangle.fill"
+        case .notConfigured: return "icloud.slash"
+        case .actionRequired, .configurationError: return "xmark.octagon.fill"
+        }
+    }
 }
 
 public struct StatusIndicator: View {
@@ -101,8 +122,8 @@ public struct StatusIndicator: View {
 
     public var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: statusIcon)
-                .foregroundColor(statusColor)
+            Image(systemName: presentation.icon)
+                .foregroundColor(presentation.color)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -124,30 +145,9 @@ public struct StatusIndicator: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .background(statusColor.opacity(0.08))
+        .background(presentation.color.opacity(0.08))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(presentation.title). \(presentation.detail)")
-    }
-
-    private var statusColor: Color {
-        switch presentation {
-        case .live: return .green
-        case .connecting, .validating: return .blue
-        case .reconnecting, .degraded: return .orange
-        case .notConfigured: return .secondary
-        case .actionRequired, .configurationError: return .red
-        }
-    }
-
-    private var statusIcon: String {
-        switch presentation {
-        case .live: return "checkmark.circle.fill"
-        case .connecting, .validating: return "arrow.triangle.2.circlepath"
-        case .reconnecting: return "wifi.exclamationmark"
-        case .degraded: return "exclamationmark.triangle.fill"
-        case .notConfigured: return "icloud.slash"
-        case .actionRequired, .configurationError: return "xmark.octagon.fill"
-        }
     }
 
     private func retry() {

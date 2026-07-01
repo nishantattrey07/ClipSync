@@ -24,6 +24,69 @@ private struct LocalAvailabilityFingerprint: Hashable {
     let bookmarked: Bool
 }
 
+private struct ClipboardRowSurface: ViewModifier {
+    let isActive: Bool
+    let isHovered: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(backgroundColor)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        isActive ? Color.accentColor.opacity(0.9) : .clear,
+                        lineWidth: 1.5
+                    )
+            }
+            .overlay(alignment: .bottom) {
+                if !isActive {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 2)
+                }
+            }
+    }
+
+    private var backgroundColor: Color {
+        if isActive {
+            return Color.accentColor.opacity(0.2)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.055)
+        }
+        return .clear
+    }
+}
+
+private struct ClipboardRowActionButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.55 : 1)
+    }
+}
+
+private extension View {
+    func clipboardListRow() -> some View {
+        listRowInsets(EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+    }
+
+    func clipboardListStyle() -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
+    }
+}
+
 private enum ClipboardDateFormatting {
     static func sectionTitle(_ date: Date) -> String {
         let calendar = Calendar.current
@@ -57,8 +120,7 @@ public struct PopoverContentView: View {
     
     public var body: some View {
         VStack(spacing: 0) {
-            // Header Tabs
-            HStack {
+            HStack(spacing: 0) {
                 Picker("", selection: $selectedTab) {
                     ForEach(PopoverTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
@@ -67,12 +129,10 @@ public struct PopoverContentView: View {
                 .pickerStyle(.segmented)
                 .accessibilityLabel("Clipboard section")
                 .accessibilityHint("Choose Local, Shared, or Bookmarks")
-                .padding(.horizontal, 12)
-                
-                Spacer()
             }
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             
             if selectedTab == .local || selectedTab == .bookmark || selectedTab == .shared {
                 HStack {
@@ -92,59 +152,18 @@ public struct PopoverContentView: View {
                         .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .background(Color(nsColor: .controlBackgroundColor))
-                .cornerRadius(8)
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+                .padding(.bottom, 7)
             }
             
             Divider()
-            
-            // Content
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    if selectedTab == .local {
-                        let deviceItems = filteredItems(localItems.filter { $0.isFromThisDevice })
-                        if deviceItems.isEmpty {
-                            EmptyTabView(
-                                icon: "doc.on.clipboard",
-                                title: "No clipboard history",
-                                subtitle: "Items you copy will appear here."
-                            )
-                        } else {
-                            ForEach(groupedByDay(deviceItems)) { group in
-                                dayHeader(group.id)
-                                ForEach(group.items) { item in
-                                    PopoverRowView(item: item, syncEngine: syncEngine)
-                                }
-                            }
-                        }
-                    } else if selectedTab == .shared {
-                        sharedTabContent
-                    } else if selectedTab == .bookmark {
-                        let bookmarkedItems = filteredItems(localItems.filter { $0.isBookmarked })
-                        if bookmarkedItems.isEmpty {
-                            EmptyTabView(
-                                icon: "star",
-                                title: "No bookmarks",
-                                subtitle: "Star items to keep them from being auto-deleted."
-                            )
-                        } else {
-                            ForEach(groupedByDay(bookmarkedItems)) { group in
-                                dayHeader(group.id)
-                                ForEach(group.items) { item in
-                                    PopoverRowView(item: item, syncEngine: syncEngine)
-                                }
-                            }
-                        }
-                    }
-                }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 8)
-            }
+
+            tabContent
         }
         .task(id: localAvailabilityFingerprint) {
             localAvailability.rebuild(from: localItems)
@@ -170,13 +189,64 @@ public struct PopoverContentView: View {
         return grouped.keys.sorted(by: >).map { LocalDayGroup(id: $0, items: grouped[$0] ?? []) }
     }
 
+    @ViewBuilder
+    private var tabContent: some View {
+        switch selectedTab {
+        case .local:
+            localList(
+                items: filteredItems(localItems.filter { $0.isFromThisDevice }),
+                emptyIcon: "doc.on.clipboard",
+                emptyTitle: "No clipboard history",
+                emptySubtitle: "Items you copy will appear here."
+            )
+        case .shared:
+            sharedTabContent
+        case .bookmark:
+            localList(
+                items: filteredItems(localItems.filter { $0.isBookmarked }),
+                emptyIcon: "star",
+                emptyTitle: "No bookmarks",
+                emptySubtitle: "Star items to keep them from being auto-deleted."
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func localList(
+        items: [LocalClipboardItem],
+        emptyIcon: String,
+        emptyTitle: String,
+        emptySubtitle: String
+    ) -> some View {
+        if items.isEmpty {
+            EmptyTabView(icon: emptyIcon, title: emptyTitle, subtitle: emptySubtitle)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
+                ForEach(groupedByDay(items)) { group in
+                    Section {
+                        ForEach(group.items) { item in
+                            PopoverRowView(item: item, syncEngine: syncEngine)
+                                .clipboardListRow()
+                        }
+                    } header: {
+                        dayHeader(group.id)
+                    }
+                }
+            }
+            .clipboardListStyle()
+        }
+    }
+
     private func dayHeader(_ date: Date) -> some View {
         Text(ClipboardDateFormatting.sectionTitle(date))
             .font(.system(size: 10, weight: .semibold))
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.top, 4)
+            .padding(.horizontal, 2)
+            .padding(.top, 8)
+            .padding(.bottom, 3)
+            .textCase(nil)
     }
     
     @ViewBuilder
@@ -292,16 +362,24 @@ struct PopoverRowView: View {
     @ObservedObject var syncEngine: SyncEngine
     @Environment(\.modelContext) private var modelContext
     @State private var isHoveringImage = false
+    @State private var isHoveringRow = false
     @State private var showDeleteConfirmation = false
     
-    // Cached computed values — populated once in .task instead of every render
-    @State private var cachedFullText: String = ""
-    @State private var cachedDetectedURL: URL? = nil
-    @State private var cachedDetectedColor: NSColor? = nil
+    private let cachedFullText: String
+    private let cachedDetectedURL: URL?
+    private let cachedDetectedColor: NSColor?
     
     // Static regex patterns — compiled once, not per-render per-row
     private static let rgbPattern = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/
     private static let hslPattern = /hsla?\(\s*(\d+)\s*,\s*(\d+)%\s*,\s*(\d+)%\s*(?:,\s*([\d.]+))?\s*\)/
+
+    init(item: LocalClipboardItem, syncEngine: SyncEngine) {
+        self.item = item
+        self._syncEngine = ObservedObject(wrappedValue: syncEngine)
+        self.cachedFullText = Self.computeFullText(item: item)
+        self.cachedDetectedURL = Self.computeDetectedURL(item: item)
+        self.cachedDetectedColor = Self.computeDetectedColor(item: item)
+    }
     
     /// Proper HSL → RGB conversion (HSL lightness ≠ HSB brightness)
     private static func hslToNSColor(h: CGFloat, s: CGFloat, l: CGFloat, a: CGFloat) -> NSColor {
@@ -384,13 +462,13 @@ struct PopoverRowView: View {
     }
 
     private var rowContent: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
             // Only show image if present, use thumbnail if available
             if item.clipboardKind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .cornerRadius(6)
                     .clipped()
                     .onHover { hovering in
@@ -414,7 +492,7 @@ struct PopoverRowView: View {
             } else if item.kind != "image", let color = cachedDetectedColor {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color(nsColor: color))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(Color.primary.opacity(0.2), lineWidth: 1)
@@ -452,7 +530,7 @@ struct PopoverRowView: View {
                     Spacer()
                     
                     // Action buttons — wrapped to prevent parent .onTapGesture from firing
-                    HStack(spacing: 4) {
+                    HStack(spacing: 2) {
                         // Bookmark Button
                         Button(action: {
                             item.isBookmarked.toggle()
@@ -465,7 +543,7 @@ struct PopoverRowView: View {
                             Image(systemName: item.isBookmarked ? "star.fill" : "star")
                                 .foregroundColor(item.isBookmarked ? .yellow : .secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ClipboardRowActionButtonStyle())
                         .help(item.isBookmarked ? "Remove bookmark" : "Add bookmark")
                         .accessibilityLabel(item.isBookmarked ? "Remove bookmark" : "Add bookmark")
                         
@@ -474,10 +552,12 @@ struct PopoverRowView: View {
                             Image(systemName: "cloud.fill")
                                 .foregroundColor(.green)
                                 .font(.system(size: 11))
+                                .frame(width: 24, height: 24)
                                 .accessibilityLabel("Synced to cloud")
                         } else if item.outboundState == .uploading {
                             ProgressView()
                                 .controlSize(.mini)
+                                .frame(width: 24, height: 24)
                                 .help("Uploading")
                                 .accessibilityLabel("Uploading to cloud")
                         } else if item.outboundState == .retryWaiting {
@@ -487,7 +567,7 @@ struct PopoverRowView: View {
                                 Image(systemName: "clock.arrow.circlepath")
                                     .foregroundColor(.orange)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClipboardRowActionButtonStyle())
                             .help(item.syncError ?? "Waiting to retry")
                             .accessibilityLabel("Retry cloud upload")
                             .accessibilityHint(item.syncError ?? "The upload is waiting to retry")
@@ -499,7 +579,7 @@ struct PopoverRowView: View {
                                 Image(systemName: "exclamationmark.icloud")
                                     .foregroundColor(.red)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClipboardRowActionButtonStyle())
                             .help(item.syncError ?? "Upload failed. Click to retry.")
                             .accessibilityLabel("Retry failed cloud upload")
                             .accessibilityHint(item.syncError ?? "Upload failed")
@@ -510,7 +590,7 @@ struct PopoverRowView: View {
                                 Image(systemName: "icloud.and.arrow.up")
                                     .foregroundColor(.orange)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClipboardRowActionButtonStyle())
                             .help("Queued for upload")
                             .accessibilityLabel("Upload queued item now")
                         } else {
@@ -520,7 +600,7 @@ struct PopoverRowView: View {
                                 Image(systemName: "icloud.and.arrow.up")
                                     .foregroundColor(.blue)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClipboardRowActionButtonStyle())
                             .help("Upload to cloud")
                             .accessibilityLabel("Upload to cloud")
                         }
@@ -530,11 +610,10 @@ struct PopoverRowView: View {
                             showDeleteConfirmation = true
                         }) {
                             Image(systemName: "trash")
-                                .foregroundColor(.red)
+                                .foregroundColor(.secondary)
                                 .font(.system(size: 11))
                         }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 4)
+                        .buttonStyle(ClipboardRowActionButtonStyle())
                         .help("Delete from local history")
                         .accessibilityLabel("Delete clipboard item")
                         .accessibilityHint("Requires confirmation")
@@ -548,18 +627,13 @@ struct PopoverRowView: View {
 
     private var styledRow: some View {
         rowContent
-        .padding(8)
-        .background(syncEngine.activeItemId == item.id ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor).opacity(0.5))
-        .cornerRadius(8)
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                    syncEngine.activeItemId == item.id
-                        ? Color.accentColor.opacity(0.75)
-                        : Color(nsColor: .separatorColor).opacity(0.45),
-                    lineWidth: syncEngine.activeItemId == item.id ? 1.5 : 1
+            .modifier(
+                ClipboardRowSurface(
+                    isActive: syncEngine.activeItemId == item.id,
+                    isHovered: isHoveringRow
                 )
-        }
+            )
+            .onHover { isHoveringRow = $0 }
     }
 
     private var interactiveRow: some View {
@@ -590,9 +664,6 @@ struct PopoverRowView: View {
         } message: {
             Text("This removes the local copy. Already-synced cloud history is unchanged.")
         }
-        .task(id: item.id) {
-            populateCachedValues()
-        }
     }
 
     private func deleteItem() {
@@ -618,11 +689,6 @@ struct PopoverRowView: View {
         return .handled
     }
 
-    private func populateCachedValues() {
-        cachedFullText = Self.computeFullText(item: item)
-        cachedDetectedURL = Self.computeDetectedURL(item: item)
-        cachedDetectedColor = Self.computeDetectedColor(item: item)
-    }
 }
 
 // Cloud Shared Tab — fetches from Supabase with device filter + pagination
@@ -666,84 +732,7 @@ struct CloudSharedTabView: View {
                 .padding(.bottom, 4)
             }
             
-            if store.isLoading && store.items.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer().frame(height: 60)
-                    ProgressView()
-                        .controlSize(.regular)
-                    Text("Loading cloud items...")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            } else if let error = store.errorMessage, store.items.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer().frame(height: 40)
-                    Image(systemName: "exclamationmark.icloud")
-                        .font(.system(size: 32))
-                        .foregroundColor(.orange)
-                    Text("Failed to load")
-                        .font(.subheadline)
-                        .fontWeight(.medium)
-                    Text(error)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(2)
-                    Button("Retry") { loadItems(refresh: true) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                }
-            } else if filteredCloudItems.isEmpty {
-                EmptyTabView(
-                    icon: "icloud.slash",
-                    title: "No cloud items",
-                    subtitle: "Items synced to Supabase will appear here."
-                )
-            } else {
-                ForEach(groupedCloudItems) { group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(ClipboardDateFormatting.sectionTitle(group.id))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 4)
-                            .padding(.bottom, 1)
-
-                        ForEach(group.items) { item in
-                            CloudRowView(
-                                item: item,
-                                syncEngine: syncEngine,
-                                localAvailability: localAvailability
-                            )
-                        }
-                    }
-                    .padding(.bottom, 6)
-                }
-                
-                if store.hasMore && !store.isLoading {
-                    Button(action: { loadMore() }) {
-                        HStack {
-                            Image(systemName: "arrow.down.circle")
-                            Text("Load More")
-                        }
-                        .font(.system(size: 12))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .padding(.top, 4)
-                } else if store.isLoading {
-                    HStack {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("Loading...")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 8)
-                }
-            }
+            cloudContent
         }
         .task {
             if store.items.isEmpty {
@@ -752,6 +741,91 @@ struct CloudSharedTabView: View {
         }
         .onChange(of: selectedDeviceFilter) { _, _ in
             loadItems(refresh: true)
+        }
+    }
+
+    @ViewBuilder
+    private var cloudContent: some View {
+        if store.isLoading && store.items.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("Loading cloud items...")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let error = store.errorMessage, store.items.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "exclamationmark.icloud")
+                    .font(.system(size: 32))
+                    .foregroundColor(.orange)
+                Text("Failed to load")
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                Text(error)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                Button("Retry") { loadItems(refresh: true) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 16)
+        } else if filteredCloudItems.isEmpty {
+            EmptyTabView(
+                icon: "icloud.slash",
+                title: "No cloud items",
+                subtitle: "Items synced to Supabase will appear here."
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
+                ForEach(groupedCloudItems) { group in
+                    Section {
+                        ForEach(group.items) { item in
+                            CloudRowView(
+                                item: item,
+                                syncEngine: syncEngine,
+                                localAvailability: localAvailability
+                            )
+                            .clipboardListRow()
+                        }
+                    } header: {
+                        Text(ClipboardDateFormatting.sectionTitle(group.id))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(.top, 8)
+                            .padding(.bottom, 3)
+                            .textCase(nil)
+                    }
+                }
+
+                if store.hasMore && !store.isLoading {
+                    Button(action: { loadMore() }) {
+                        Label("Load More", systemImage: "arrow.down.circle")
+                            .font(.system(size: 12))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .clipboardListRow()
+                } else if store.isLoading {
+                    HStack {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Loading...")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .clipboardListRow()
+                }
+            }
+            .clipboardListStyle()
         }
     }
     
@@ -793,6 +867,7 @@ struct CloudRowView: View {
     @ObservedObject var localAvailability: SharedLocalAvailabilityIndex
     @ObservedObject private var directory = DeviceDirectoryStore.shared
     @State private var isHoveringImage = false
+    @State private var isHoveringRow = false
     @State private var fullImageData: Data?
     @State private var isBookmarking = false
 
@@ -811,13 +886,13 @@ struct CloudRowView: View {
     
     var body: some View {
         let localState = localAvailability.state(for: item.id)
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
             // Thumbnail for images
             if item.kind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .cornerRadius(6)
                     .clipped()
                     .onHover { hovering in
@@ -873,12 +948,15 @@ struct CloudRowView: View {
                     Spacer()
 
                     if localState.available {
-                        Text("Available locally")
-                            .font(.system(size: 9))
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
                             .foregroundColor(.green)
+                            .frame(width: 20, height: 24)
+                            .help("Available locally")
+                            .accessibilityLabel("Available locally")
                     }
                     
-                    HStack(spacing: 4) {
+                    HStack(spacing: 2) {
                         Button(action: {
                             isBookmarking = true
                             Task {
@@ -896,7 +974,7 @@ struct CloudRowView: View {
                             }
                         }
                         .disabled(isBookmarking || localState.bookmarked || item.failure != nil)
-                        .buttonStyle(.plain)
+                        .buttonStyle(ClipboardRowActionButtonStyle())
                         .help("Save in Bookmarks")
                         .accessibilityLabel(
                             localState.bookmarked ? "Already bookmarked" : "Save in Bookmarks"
@@ -906,22 +984,13 @@ struct CloudRowView: View {
                 }
             }
         }
-        .padding(8)
-        .background(
-            syncEngine.activeItemId == item.id
-                ? Color.accentColor.opacity(0.2)
-                : Color(nsColor: .controlBackgroundColor).opacity(0.8)
+        .modifier(
+            ClipboardRowSurface(
+                isActive: syncEngine.activeItemId == item.id,
+                isHovered: isHoveringRow
+            )
         )
-        .cornerRadius(8)
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                    syncEngine.activeItemId == item.id
-                        ? Color.accentColor.opacity(0.75)
-                        : Color(nsColor: .separatorColor).opacity(0.55),
-                    lineWidth: syncEngine.activeItemId == item.id ? 1.5 : 1
-                )
-        }
+        .onHover { isHoveringRow = $0 }
         .contentShape(Rectangle())
         .focusable()
         .accessibilityElement(children: .contain)
@@ -1031,7 +1100,7 @@ struct URLPreviewView: View {
         Button {
             NSWorkspace.shared.open(url)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Group {
                     if let icon = metadata?.icon {
                         Image(nsImage: icon)
@@ -1039,11 +1108,11 @@ struct URLPreviewView: View {
                             .scaledToFit()
                     } else {
                         Image(systemName: "globe")
-                            .font(.system(size: 12))
+                            .font(.system(size: 10))
                             .foregroundColor(.blue)
                     }
                 }
-                .frame(width: 18, height: 18)
+                .frame(width: 14, height: 14)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(metadata?.title ?? url.host(percentEncoded: false) ?? url.absoluteString)
@@ -1071,9 +1140,7 @@ struct URLPreviewView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(6)
-        .background(Color.blue.opacity(0.06))
-        .cornerRadius(6)
+        .padding(.vertical, 2)
         .help("Open \(url.absoluteString)")
         .accessibilityLabel("Open link to \(url.host(percentEncoded: false) ?? url.absoluteString)")
         .accessibilityHint("Opens in your default browser")

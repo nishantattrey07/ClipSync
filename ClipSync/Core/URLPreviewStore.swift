@@ -1,6 +1,8 @@
 import AppKit
 import Combine
 import Darwin
+import Network
+import Security
 
 public struct URLPreviewMetadata {
     public let title: String
@@ -14,15 +16,195 @@ private struct URLPreviewCacheEntry {
     var lastAccessedAt: Date
 }
 
-private final class URLPreviewSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+nonisolated struct URLPreviewHTTPResponse: Sendable {
+    let statusCode: Int
+    let headers: [String: String]
+    let body: Data
+}
+
+nonisolated protocol URLPreviewResolving: Sendable {
+    func addresses(for host: String) async throws -> [String]
+}
+
+nonisolated protocol URLPreviewTransporting: Sendable {
+    func fetch(_ url: URL, pinnedAddress: String) async throws -> URLPreviewHTTPResponse
+}
+
+nonisolated struct SystemURLPreviewResolver: URLPreviewResolving {
+    func addresses(for host: String) async throws -> [String] {
+        let addresses = await Task.detached(priority: .utility) {
+            URLPreviewStore.resolvedAddresses(for: host)
+        }.value
+        guard !addresses.isEmpty else { throw URLPreviewError.dnsResolutionFailed }
+        return addresses
+    }
+}
+
+nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unchecked Sendable {
+    private let bodyLimit = 262_144
+    private let responseLimit = 278_528
+    private let timeout: TimeInterval = 8
+
+    func fetch(_ url: URL, pinnedAddress: String) async throws -> URLPreviewHTTPResponse {
+        guard let hostname = url.host(percentEncoded: false) else {
+            throw URLPreviewError.invalidResponse
+        }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
+        let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let connection = NWConnection(
+            host: NWEndpoint.Host(pinnedAddress),
+            port: .https,
+            using: parameters
+        )
+        let context = PinnedRequestContext(connection: connection)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                context.install(continuation)
+                connection.stateUpdateHandler = { [weak self, weak context] state in
+                    guard let self, let context else { return }
+                    switch state {
+                    case .ready:
+                        self.sendRequest(url, hostname: hostname, connection: connection, context: context)
+                    case .failed(let error):
+                        context.finish(.failure(error))
+                    case .cancelled:
+                        context.finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: .global(qos: .utility))
+                Task {
+                    try? await Task.sleep(for: .seconds(self.timeout))
+                    context.finish(.failure(URLError(.timedOut)))
+                }
+            }
+        } onCancel: {
+            context.finish(.failure(CancellationError()))
+        }
+    }
+
+    private func sendRequest(
+        _ url: URL,
+        hostname: String,
+        connection: NWConnection,
+        context: PinnedRequestContext
     ) {
-        completionHandler(nil)
+        let path = url.path.isEmpty ? "/" : url.path
+        let request = "GET \(path) HTTP/1.1\r\nHost: \(hostname)\r\nAccept: text/html,application/xhtml+xml\r\nUser-Agent: ClipSync-Preview/1\r\nRange: bytes=0-262143\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
+            if let error {
+                context.finish(.failure(error))
+            } else {
+                self?.receive(connection: connection, context: context)
+            }
+        })
+    }
+
+    private func receive(connection: NWConnection, context: PinnedRequestContext) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty, !context.append(data, limit: self.responseLimit) {
+                context.finish(.failure(URLPreviewError.responseTooLarge))
+                return
+            }
+            if let error {
+                context.finish(.failure(error))
+            } else if complete {
+                do {
+                    context.finish(.success(try Self.parse(context.data, bodyLimit: self.bodyLimit)))
+                } catch {
+                    context.finish(.failure(error))
+                }
+            } else {
+                self.receive(connection: connection, context: context)
+            }
+        }
+    }
+
+    static func parse(_ data: Data, bodyLimit: Int = 262_144) throws -> URLPreviewHTTPResponse {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let boundary = data.range(of: separator),
+              let headerText = String(data: data[..<boundary.lowerBound], encoding: .isoLatin1) else {
+            throw URLPreviewError.invalidResponse
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first,
+              let statusCode = Int(statusLine.split(separator: " ").dropFirst().first ?? "") else {
+            throw URLPreviewError.invalidResponse
+        }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers[String(line[..<colon]).lowercased()] = String(line[line.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+        }
+        var body = Data(data[boundary.upperBound...])
+        if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+            body = try decodeChunked(body, limit: bodyLimit)
+        }
+        if let length = headers["content-length"].flatMap(Int.init), length != body.count {
+            throw URLPreviewError.invalidResponse
+        }
+        guard body.count <= bodyLimit else { throw URLPreviewError.responseTooLarge }
+        return URLPreviewHTTPResponse(statusCode: statusCode, headers: headers, body: body)
+    }
+
+    private static func decodeChunked(_ data: Data, limit: Int) throws -> Data {
+        var remaining = data
+        var output = Data()
+        let lineBreak = Data("\r\n".utf8)
+        while true {
+            guard let lineRange = remaining.range(of: lineBreak),
+                  let line = String(data: remaining[..<lineRange.lowerBound], encoding: .ascii),
+                  let size = Int(line.split(separator: ";", maxSplits: 1)[0], radix: 16) else {
+                throw URLPreviewError.invalidResponse
+            }
+            remaining.removeSubrange(..<lineRange.upperBound)
+            if size == 0 { return output }
+            guard size <= remaining.count, output.count + size <= limit else {
+                throw URLPreviewError.responseTooLarge
+            }
+            output.append(remaining.prefix(size))
+            remaining.removeFirst(size)
+            guard remaining.starts(with: lineBreak) else { throw URLPreviewError.invalidResponse }
+            remaining.removeFirst(lineBreak.count)
+        }
+    }
+}
+
+nonisolated private final class PinnedRequestContext: @unchecked Sendable {
+    private let lock = NSLock()
+    private let connection: NWConnection
+    private var continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>?
+    private var completed = false
+    private(set) var data = Data()
+
+    init(connection: NWConnection) { self.connection = connection }
+
+    func install(_ continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>) {
+        lock.withLock { self.continuation = continuation }
+    }
+
+    func append(_ bytes: Data, limit: Int) -> Bool {
+        lock.withLock {
+            guard !completed, data.count + bytes.count <= limit else { return false }
+            data.append(bytes)
+            return true
+        }
+    }
+
+    func finish(_ result: Result<URLPreviewHTTPResponse, Error>) {
+        let continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>? = lock.withLock {
+            guard !completed else { return nil }
+            completed = true
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        connection.cancel()
+        continuation?.resume(with: result)
     }
 }
 
@@ -37,17 +219,23 @@ public final class URLPreviewStore: ObservableObject {
     private let maxCacheEntries: Int
     private let maxConcurrentRequests: Int
     private let cacheTTL: TimeInterval
+    private let resolver: any URLPreviewResolving
+    private let transport: any URLPreviewTransporting
 
     init(
         isEnabled: Bool? = nil,
         maxCacheEntries: Int = 128,
         maxConcurrentRequests: Int = 8,
-        cacheTTL: TimeInterval = 6 * 60 * 60
+        cacheTTL: TimeInterval = 6 * 60 * 60,
+        resolver: any URLPreviewResolving = SystemURLPreviewResolver(),
+        transport: any URLPreviewTransporting = PinnedURLPreviewTransport()
     ) {
         self.isEnabled = isEnabled ?? Preferences.shared.urlPreviewsEnabled
         self.maxCacheEntries = max(1, maxCacheEntries)
         self.maxConcurrentRequests = max(1, maxConcurrentRequests)
         self.cacheTTL = cacheTTL
+        self.resolver = resolver
+        self.transport = transport
     }
 
     public func setEnabled(_ enabled: Bool) {
@@ -79,7 +267,9 @@ public final class URLPreviewStore: ObservableObject {
         }
         guard inFlight.count < maxConcurrentRequests else { return fallback }
 
-        let task = Task { await Self.fetchMetadata(for: requestURL) }
+        let resolver = self.resolver
+        let transport = self.transport
+        let task = Task { await Self.fetchMetadata(for: requestURL, resolver: resolver, transport: transport) }
         inFlight[key] = task
         let metadata = await task.value
         inFlight[key] = nil
@@ -107,10 +297,18 @@ public final class URLPreviewStore: ObservableObject {
         }
     }
 
-    private static func fetchMetadata(for initialURL: URL) async -> URLPreviewMetadata {
+    private static func fetchMetadata(
+        for initialURL: URL,
+        resolver: any URLPreviewResolving,
+        transport: any URLPreviewTransporting
+    ) async -> URLPreviewMetadata {
         let fallback = fallbackMetadata(for: initialURL)
         do {
-            let title = try await fetchTitleFollowingSafeRedirects(from: initialURL)
+            let title = try await fetchTitleFollowingSafeRedirects(
+                from: initialURL,
+                resolver: resolver,
+                transport: transport
+            )
             return URLPreviewMetadata(title: title ?? fallback.title, host: fallback.host, icon: nil)
         } catch {
             guard !Task.isCancelled else { return fallback }
@@ -122,40 +320,26 @@ public final class URLPreviewStore: ObservableObject {
         }
     }
 
-    private static func fetchTitleFollowingSafeRedirects(from initialURL: URL) async throws -> String? {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 6
-        configuration.timeoutIntervalForResource = 8
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.httpMaximumConnectionsPerHost = 2
-        let delegate = URLPreviewSessionDelegate()
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
+    private static func fetchTitleFollowingSafeRedirects(
+        from initialURL: URL,
+        resolver: any URLPreviewResolving,
+        transport: any URLPreviewTransporting
+    ) async throws -> String? {
         var currentURL = initialURL
         for redirectCount in 0...4 {
             try Task.checkCancellation()
-            guard await resolvesOnlyToPublicAddresses(currentURL) else {
+            guard let host = currentURL.host(percentEncoded: false) else {
                 throw URLPreviewError.privateDestination
             }
-
-            var request = URLRequest(url: currentURL)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 6
-            request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-            request.setValue("ClipSync-Preview/1", forHTTPHeaderField: "User-Agent")
-            request.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
-
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw URLPreviewError.invalidResponse
+            let addresses = try await resolver.addresses(for: host)
+            guard !addresses.isEmpty, addresses.allSatisfy(isPublicPreviewHost),
+                  let pinnedAddress = addresses.sorted().first else {
+                throw URLPreviewError.privateDestination
             }
-            if (300..<400).contains(http.statusCode) {
+            let response = try await transport.fetch(currentURL, pinnedAddress: pinnedAddress)
+            if (300..<400).contains(response.statusCode) {
                 guard redirectCount < 4,
-                      let location = http.value(forHTTPHeaderField: "Location"),
+                      let location = response.headers["location"],
                       let redirected = URL(string: location, relativeTo: currentURL)?.absoluteURL,
                       let safeRedirect = previewRequestURL(for: redirected) else {
                     throw URLPreviewError.unsafeRedirect
@@ -163,25 +347,16 @@ public final class URLPreviewStore: ObservableObject {
                 currentURL = safeRedirect
                 continue
             }
-            guard (200..<300).contains(http.statusCode) else {
+            guard (200..<300).contains(response.statusCode) else {
                 throw URLPreviewError.invalidResponse
             }
-            let mimeType = http.mimeType?.lowercased() ?? ""
+            let mimeType = response.headers["content-type"]?.split(separator: ";").first
+                .map(String.init)?.lowercased() ?? ""
             guard mimeType == "text/html" || mimeType == "application/xhtml+xml" else {
                 throw URLPreviewError.unsupportedContent
             }
-            if http.expectedContentLength > 262_144 {
-                throw URLPreviewError.responseTooLarge
-            }
-
-            var data = Data()
-            data.reserveCapacity(32_768)
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                guard data.count < 262_144 else { throw URLPreviewError.responseTooLarge }
-                data.append(byte)
-            }
-            return htmlTitle(from: data)
+            guard response.body.count <= 262_144 else { throw URLPreviewError.responseTooLarge }
+            return htmlTitle(from: response.body)
         }
         throw URLPreviewError.unsafeRedirect
     }
@@ -250,15 +425,7 @@ public final class URLPreviewStore: ObservableObject {
         return !normalized.contains(":")
     }
 
-    private static func resolvesOnlyToPublicAddresses(_ url: URL) async -> Bool {
-        guard let host = url.host(percentEncoded: false) else { return false }
-        return await Task.detached(priority: .utility) {
-            let addresses = resolvedAddresses(for: host)
-            return !addresses.isEmpty && addresses.allSatisfy(isPublicPreviewHost)
-        }.value
-    }
-
-    nonisolated private static func resolvedAddresses(for host: String) -> [String] {
+    nonisolated static func resolvedAddresses(for host: String) -> [String] {
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
             ai_family: AF_UNSPEC,
@@ -343,7 +510,8 @@ public final class URLPreviewStore: ObservableObject {
     }
 }
 
-private enum URLPreviewError: LocalizedError {
+enum URLPreviewError: LocalizedError {
+    case dnsResolutionFailed
     case invalidResponse
     case privateDestination
     case responseTooLarge
@@ -352,6 +520,7 @@ private enum URLPreviewError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .dnsResolutionFailed: return "The preview hostname could not be resolved."
         case .invalidResponse: return "The preview server returned an invalid response."
         case .privateDestination: return "The preview resolved to a private network address."
         case .responseTooLarge: return "The preview response exceeded 256 KB."

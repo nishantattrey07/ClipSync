@@ -10,6 +10,75 @@ import SwiftUI
 
 enum ClipboardHistoryStore {
     @MainActor
+    static func persist(
+        _ item: LocalClipboardItem,
+        origin: SyncEngine.PersistenceOrigin,
+        context: ModelContext
+    ) -> UUID? {
+        let itemId = item.id
+        let existing = try? context.fetch(
+            FetchDescriptor<LocalClipboardItem>(
+                predicate: #Predicate { $0.id == itemId }
+            )
+        )
+        if let existingItem = existing?.first {
+            AppLogger.shared.debug(
+                "Skipping duplicate item (same UUID): \(itemId)",
+                category: .database
+            )
+            return existingItem.id
+        }
+
+        if origin == .localCapture,
+           let hash = item.contentHash,
+           !hash.isEmpty {
+            let hashMatches = try? context.fetch(
+                FetchDescriptor<LocalClipboardItem>(
+                    predicate: #Predicate { $0.contentHash == hash }
+                )
+            )
+            if let match = hashMatches?.first {
+                match.contentHash = item.contentHash
+                match.timestamp = max(match.timestamp, item.timestamp)
+                match.preview = item.preview
+                match.sourceDevice = item.sourceDevice
+                match.isFromThisDevice = true
+                match.rawData = item.rawData
+                match.rtfData = item.rtfData
+                match.thumbnailData = item.thumbnailData
+                match.mimeType = item.mimeType
+                do {
+                    try context.save()
+                    AppLogger.shared.debug(
+                        "Dedup: updated existing local item with matching content",
+                        category: .database
+                    )
+                    return match.id
+                } catch {
+                    AppLogger.shared.error(
+                        "SwiftData save failed after local dedup update",
+                        category: .database,
+                        error: error
+                    )
+                    return nil
+                }
+            }
+        }
+
+        context.insert(item)
+        do {
+            try context.save()
+        } catch {
+            AppLogger.shared.error("SwiftData save failed", category: .database, error: error)
+            return nil
+        }
+
+        enforceHistoryLimit(context: context)
+        performRetentionCleanup(context: context)
+        return item.id
+    }
+
+    @MainActor
     static func clearAllNonBookmarked(context: ModelContext) {
         let descriptor = FetchDescriptor<LocalClipboardItem>(
             predicate: #Predicate { !$0.isBookmarked }
@@ -60,6 +129,29 @@ enum ClipboardHistoryStore {
             try context.save()
         } catch {
             AppLogger.shared.error(logMessage, category: .database, error: error)
+        }
+    }
+
+    @MainActor
+    private static func enforceHistoryLimit(context: ModelContext) {
+        let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [
+            SortDescriptor(\.timestamp, order: .forward)
+        ])
+        guard let items = try? context.fetch(descriptor) else { return }
+        let unbookmarkedItems = items.filter { !$0.isBookmarked }
+        guard unbookmarkedItems.count > 200 else { return }
+
+        for item in unbookmarkedItems.prefix(unbookmarkedItems.count - 200) {
+            context.delete(item)
+        }
+        do {
+            try context.save()
+        } catch {
+            AppLogger.shared.error(
+                "SwiftData save failed after cleanup",
+                category: .database,
+                error: error
+            )
         }
     }
 }
@@ -122,97 +214,13 @@ class AppDependencies {
         }
 
         syncEngine.modelContext = modelContainer.mainContext
-        syncEngine.onLocalItemCopied = { [weak self] localItem in
+        syncEngine.onLocalItemCopied = { [weak self] localItem, origin in
             guard let self else { return nil }
-            let context = self.modelContainer.mainContext
-
-            // Check for duplicate by UUID (realtime + catch-up can deliver the same item)
-            let existingId = localItem.id
-            let existing = try? context.fetch(
-                FetchDescriptor<LocalClipboardItem>(
-                    predicate: #Predicate { $0.id == existingId }))
-            if let existingItem = existing?.first {
-                AppLogger.shared.debug(
-                    "Skipping duplicate item (same UUID): \(existingId)", category: .database)
-                return existingItem.id
-            }
-
-            // Content-hash dedup: reuse the existing persisted UUID so auto-sync can
-            // upload an unsynced match instead of looking for a discarded new UUID.
-            var dedupMatch: LocalClipboardItem?
-            if let hash = localItem.contentHash, !hash.isEmpty {
-                let hashToCheck = hash
-                let hashMatches = try? context.fetch(
-                    FetchDescriptor<LocalClipboardItem>(
-                        predicate: #Predicate { $0.contentHash == hashToCheck })
-                )
-                dedupMatch = hashMatches?.first
-            }
-
-            if let match = dedupMatch {
-                match.contentHash = localItem.contentHash ?? match.contentHash
-                match.timestamp = max(match.timestamp, localItem.timestamp)
-                if localItem.isFromThisDevice {
-                    match.preview = localItem.preview
-                    match.sourceDevice = localItem.sourceDevice
-                    match.isFromThisDevice = true
-                    match.rawData = localItem.rawData
-                    match.rtfData = localItem.rtfData
-                    match.thumbnailData = localItem.thumbnailData
-                    match.mimeType = localItem.mimeType
-                } else {
-                    match.rawData = match.rawData ?? localItem.rawData
-                    match.thumbnailData = match.thumbnailData ?? localItem.thumbnailData
-                    match.mimeType = match.mimeType ?? localItem.mimeType
-                }
-                do {
-                    try context.save()
-                } catch {
-                    AppLogger.shared.error(
-                        "SwiftData save failed after dedup timestamp update",
-                        category: .database,
-                        error: error)
-                    return nil
-                }
-                AppLogger.shared.debug(
-                    "Dedup: updated existing item with matching content",
-                    category: .database)
-                return match.id
-            }
-
-            context.insert(localItem)
-            do {
-                try context.save()
-            } catch {
-                AppLogger.shared.error(
-                    "SwiftData save failed", category: .database, error: error)
-                return nil
-            }
-
-            // Limit to 200 items (excluding bookmarks)
-            let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [
-                SortDescriptor(\.timestamp, order: .forward)
-            ])
-            if let items = try? context.fetch(descriptor) {
-                let unbookmarkedItems = items.filter { !$0.isBookmarked }
-                if unbookmarkedItems.count > 200 {
-                    let itemsToDelete = unbookmarkedItems.prefix(unbookmarkedItems.count - 200)
-                    for item in itemsToDelete {
-                        context.delete(item)
-                    }
-                    do {
-                        try context.save()
-                    } catch {
-                        AppLogger.shared.error(
-                            "SwiftData save failed after cleanup", category: .database,
-                            error: error)
-                    }
-                }
-            }
-
-            // Time-based retention cleanup
-            ClipboardHistoryStore.performRetentionCleanup(context: context)
-            return localItem.id
+            return ClipboardHistoryStore.persist(
+                localItem,
+                origin: origin,
+                context: self.modelContainer.mainContext
+            )
         }
 
         if isPersistentStoreAvailable {

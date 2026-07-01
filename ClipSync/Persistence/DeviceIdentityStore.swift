@@ -42,7 +42,14 @@ public final class DeviceIdentityStore: ObservableObject {
 
     public var deviceId: UUID? { identity?.deviceId }
 
+    private let persistence: any DeviceIdentityPersistence
+    private let legacyDeviceId: () -> String?
+    private let replacementFactory: () throws -> DeviceIdentity
+
     private init() {
+        persistence = KeychainHelper.shared
+        legacyDeviceId = { Preferences.shared.deviceId }
+        replacementFactory = Self.makeReplacementIdentity
         if RuntimeEnvironment.isRunningTests {
             identity = DeviceIdentity(
                 deviceId: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
@@ -51,6 +58,17 @@ public final class DeviceIdentityStore: ObservableObject {
             return
         }
 
+        loadIdentity()
+    }
+
+    init(
+        persistence: any DeviceIdentityPersistence,
+        legacyDeviceId: @escaping () -> String? = { nil },
+        replacementFactory: (() throws -> DeviceIdentity)? = nil
+    ) {
+        self.persistence = persistence
+        self.legacyDeviceId = legacyDeviceId
+        self.replacementFactory = replacementFactory ?? Self.makeReplacementIdentity
         loadIdentity()
     }
 
@@ -72,9 +90,10 @@ public final class DeviceIdentityStore: ObservableObject {
                 "ClipSync cannot safely create a new identity until Keychain access works. Unlock the login Keychain or allow access, then retry."
             )
         }
-        let replacement = try Self.makeReplacementIdentity()
-        try KeychainHelper.shared.replaceDeviceIdentityAfterCorruption(replacement)
-        identity = replacement
+        let replacement = try replacementFactory()
+        let validatedReplacement = try Self.validate(replacement)
+        try persistence.replaceDeviceIdentityAfterCorruption(validatedReplacement)
+        identity = validatedReplacement
         errorMessage = nil
         recoveryAction = nil
     }
@@ -84,8 +103,8 @@ public final class DeviceIdentityStore: ObservableObject {
     public func retryKeychainAccess() throws {
         do {
             identity = try Self.loadOrCreate(
-                keychain: KeychainHelper.shared,
-                legacyDeviceId: Preferences.shared.deviceId
+                keychain: persistence,
+                legacyDeviceId: legacyDeviceId()
             )
             errorMessage = nil
             recoveryAction = nil
@@ -168,8 +187,8 @@ public final class DeviceIdentityStore: ObservableObject {
     private func loadIdentity() {
         do {
             identity = try Self.loadOrCreate(
-                keychain: KeychainHelper.shared,
-                legacyDeviceId: Preferences.shared.deviceId
+                keychain: persistence,
+                legacyDeviceId: legacyDeviceId()
             )
             errorMessage = nil
             recoveryAction = nil

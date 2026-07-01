@@ -5,6 +5,11 @@ import SwiftData
 
 @MainActor
 public final class SyncEngine: ObservableObject {
+    public enum PersistenceOrigin {
+        case localCapture
+        case cloud
+    }
+
     public enum SyncStatus {
         case idle
         case sending
@@ -17,7 +22,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var activeItemId: UUID?
     @Published public private(set) var realtimeState: RealtimeConnectionState = .idle
 
-    public var onLocalItemCopied: ((LocalClipboardItem) -> UUID?)?
+    public var onLocalItemCopied: ((LocalClipboardItem, PersistenceOrigin) -> UUID?)?
     public var modelContext: SwiftData.ModelContext?
     
     private let sharedStore: any SharedItemsStoring
@@ -34,6 +39,9 @@ public final class SyncEngine: ObservableObject {
     private let cursorStore: any SyncCursorStoring
     private let notificationCenter: NotificationCenter
     private let clock: SyncClock
+    private let localItemFactory = LocalClipboardItemFactory()
+    private let outboundPayloadPreparer = OutboundPayloadPreparer()
+    private let inboundPayloadDecoder: InboundPayloadDecoder
     
     private var outboundDrainTask: Task<Void, Never>?
     private var outboundRetryTask: Task<Void, Never>?
@@ -44,12 +52,6 @@ public final class SyncEngine: ObservableObject {
     private var lastCatchUpError: String?
     
     private var isRunning = false
-    
-    struct PreparedUpload: Sendable {
-        let ciphertext: String?
-        let encryptedImage: Data?
-        let thumbnailCiphertext: String?
-    }
     
     public convenience init() {
         self.init(dependencies: .live())
@@ -70,6 +72,7 @@ public final class SyncEngine: ObservableObject {
         self.cursorStore = dependencies.cursorStore
         self.notificationCenter = dependencies.notificationCenter
         self.clock = dependencies.clock
+        self.inboundPayloadDecoder = InboundPayloadDecoder(repository: dependencies.clipboardRepository)
         clipboardMonitor.onClipboardChanged = { [weak self] content in
             self?.handleClipboardChange(content)
         }
@@ -266,62 +269,20 @@ public final class SyncEngine: ObservableObject {
             return
         }
         
-        // 1. Unconditionally create and save the local item
         let itemId = UUID()
         self.activeItemId = itemId
-        let deviceId = deviceIdentityStore.deviceId
-        
-        let kind: ClipboardItemKind
-        let previewStr: String
-        var rawData: Data? = nil
-        var mimeType: String? = nil
-        
-        var rtfData: Data? = nil
-        var thumbnailData: Data? = nil
-        
-        switch content {
-        case .text(let text, let rtf):
-            kind = .text
-            previewStr = text.count > 100 ? String(text.prefix(100)) + "..." : text
-            rawData = text.data(using: .utf8)
-            rtfData = rtf
-        case .image(let data, let mime, let thumb):
-            kind = .image
-            previewStr = "Copied Image"
-            rawData = data
-            mimeType = mime
-            thumbnailData = thumb
-        case .unsupported:
-            return
-        }
-        
-        let canonicalBytes = ContentProcessor.canonicalBytes(for: content)
-        let contentHash = await Task.detached(priority: .utility) {
-            canonicalBytes.map(Self.stableContentHash)
-        }.value
-        
         let shouldAutoSync = preferences.autoSyncEnabled
-        let localItem = LocalClipboardItem(
+        guard let localItem = await localItemFactory.makeItem(
+            from: content,
             id: itemId,
-            kind: kind,
-            preview: previewStr,
-            sourceDevice: deviceId?.uuidString ?? "This device",
-            timestamp: clock.now(),
-            isFromThisDevice: true,
-            syncState: shouldAutoSync ? .pending : .local,
-            contentHash: contentHash,
-            syncUpdatedAt: clock.now(),
-            syncRequestedAutomatically: shouldAutoSync,
-            isBookmarked: false,
-            rawData: rawData,
-            rtfData: rtfData,
-            thumbnailData: thumbnailData,
-            mimeType: mimeType
-        )
+            deviceId: deviceIdentityStore.deviceId,
+            now: clock.now(),
+            autoSync: shouldAutoSync
+        ) else { return }
         
         // Pass to the app to save to SwiftData (unencrypted local DB)
         // Already on @MainActor — call directly
-        guard let persistedItemId = self.onLocalItemCopied?(localItem) else {
+        guard let persistedItemId = self.onLocalItemCopied?(localItem, .localCapture) else {
             AppLogger.shared.error("Failed to persist clipboard item before sync", category: .database)
             syncStatus = .error("Failed to save clipboard item")
             return
@@ -399,7 +360,7 @@ public final class SyncEngine: ObservableObject {
     func uploadQueuedItem(id: UUID, keys: DerivedKeys, context: ModelContext) async {
         guard let item = fetchLocalItem(id: id, context: context) else { return }
         let identity: DeviceIdentity
-        let prepared: PreparedUpload
+        let prepared: PreparedOutboundUpload
         do {
             identity = try deviceIdentityStore.requireIdentity()
             prepared = try await prepareUpload(for: item, keys: keys, context: context)
@@ -476,52 +437,9 @@ public final class SyncEngine: ObservableObject {
         for item: LocalClipboardItem,
         keys: DerivedKeys,
         context: ModelContext
-    ) async throws -> PreparedUpload {
-        if item.pendingChannelId == keys.channelId {
-            if item.clipboardKind == .text, let ciphertext = item.pendingCiphertext {
-                return PreparedUpload(ciphertext: ciphertext, encryptedImage: nil, thumbnailCiphertext: nil)
-            }
-            if item.clipboardKind == .image, let image = item.pendingEncryptedImage {
-                return PreparedUpload(
-                    ciphertext: nil,
-                    encryptedImage: image,
-                    thumbnailCiphertext: item.pendingThumbnailCiphertext
-                )
-            }
-        }
-
-        if let pendingChannelId = item.pendingChannelId,
-           pendingChannelId != keys.channelId {
-            throw OutboundQueueError.channelChanged
-        }
-        guard let rawData = item.rawData else {
-            throw ClipboardRepositoryError.invalidUploadPayload
-        }
-        let kind = item.clipboardKind
-        let thumbnailData = item.thumbnailData
-        guard kind == .text || kind == .image else {
-            throw ClipboardRepositoryError.invalidUploadPayload
-        }
-        let prepared = try await Task.detached(priority: .utility) {
-            if kind == .text {
-                return PreparedUpload(
-                    ciphertext: try Encryption.encrypt(
-                        rawData,
-                        using: keys.encryptionKey
-                    ).base64EncodedString(),
-                    encryptedImage: nil,
-                    thumbnailCiphertext: nil
-                )
-            }
-            return PreparedUpload(
-                ciphertext: nil,
-                encryptedImage: try Encryption.encrypt(rawData, using: keys.encryptionKey),
-                thumbnailCiphertext: try thumbnailData.map {
-                    try Encryption.encrypt($0, using: keys.encryptionKey).base64EncodedString()
-                }
-            )
-        }.value
-
+    ) async throws -> PreparedOutboundUpload {
+        let prepared = try await outboundPayloadPreparer.prepare(item, keys: keys)
+        guard prepared.requiresPersistence else { return prepared }
         item.pendingChannelId = keys.channelId
         item.pendingCiphertext = prepared.ciphertext
         item.pendingEncryptedImage = prepared.encryptedImage
@@ -749,63 +667,14 @@ public final class SyncEngine: ObservableObject {
     ) async throws {
         syncStatus = .receiving
 
-        guard item.payloadVersion == 1 else {
-            throw InboundSyncError.unsupportedPayloadVersion(item.payloadVersion)
-        }
-
-        let rawData: Data
-        let preview: String
-        let thumbnailData: Data?
-
-        let itemKind = ClipboardItemKind(persistedValue: item.kind)
-        switch itemKind {
-        case .text:
-            guard let ciphertext = item.ciphertext,
-                  let encryptedData = Data(base64Encoded: ciphertext) else {
-                throw InboundSyncError.invalidTextPayload
-            }
-            do {
-                rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
-            } catch {
-                throw InboundSyncError.corruptPayload
-            }
-            guard let text = String(data: rawData, encoding: .utf8) else {
-                throw InboundSyncError.invalidTextPayload
-            }
-            preview = text.count > 100 ? String(text.prefix(100)) + "..." : text
-            thumbnailData = nil
-        case .image:
-            guard let imagePath = item.imagePath else {
-                throw InboundSyncError.missingImagePath
-            }
-            let encryptedData = try await clipboardRepository.downloadImage(path: imagePath)
-            do {
-                rawData = try Encryption.decrypt(encryptedData, using: derivedKeys.encryptionKey)
-            } catch {
-                throw InboundSyncError.corruptPayload
-            }
-            preview = "Received Image"
-            thumbnailData = await ContentProcessor.generateThumbnailAsync(from: rawData)
-        case .unknown(let kind):
-            throw InboundSyncError.unsupportedKind(kind)
-        }
-
-        let localItem = LocalClipboardItem(
-            id: item.id,
-            kind: itemKind,
-            preview: preview,
-            sourceDevice: item.deviceId.uuidString,
-            timestamp: item.createdAt,
-            isFromThisDevice: item.deviceId == deviceIdentityStore.deviceId,
-            syncState: .synced,
-            contentHash: Self.stableContentHash(rawData),
-            isBookmarked: false,
-            rawData: rawData,
-            thumbnailData: thumbnailData,
-            mimeType: item.mimeType
+        let localItem = try await inboundPayloadDecoder.decode(
+            item,
+            keys: derivedKeys,
+            currentDeviceId: deviceIdentityStore.deviceId
         )
 
-        guard onLocalItemCopied?(localItem) != nil else {
+        guard let persistedId = onLocalItemCopied?(localItem, .cloud),
+              persistedId == item.id else {
             throw InboundSyncError.localPersistenceFailed
         }
         lastSyncedItem = item
@@ -1079,7 +948,8 @@ public final class SyncEngine: ObservableObject {
                 thumbnailData: item.thumbnailData,
                 mimeType: item.mimeType
             )
-            guard let persistedId = onLocalItemCopied?(localItem),
+            guard let persistedId = onLocalItemCopied?(localItem, .cloud),
+                  persistedId == item.id,
                   let persisted = try context.fetch(
                     FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == persistedId })
                   ).first else {
@@ -1189,49 +1059,6 @@ enum OutboundQueueError: LocalizedError {
             return "This upload was queued for a different clipboard channel. Send it manually to rebind it."
         case .persistenceFailed:
             return "ClipSync could not durably save the outbound upload state."
-        }
-    }
-}
-
-private enum InboundSyncError: LocalizedError {
-    case invalidTextPayload
-    case missingImagePath
-    case unsupportedKind(String)
-    case unsupportedPayloadVersion(Int16)
-    case corruptPayload
-    case localPersistenceFailed
-    case permanentFailureRequiresAcknowledgement
-    case retryScheduled(Date)
-
-    var failureKind: InboundItemJournal.FailureKind {
-        switch self {
-        case .unsupportedKind, .unsupportedPayloadVersion:
-            return .incompatible
-        case .invalidTextPayload, .missingImagePath, .corruptPayload:
-            return .corrupt
-        case .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled:
-            return .retryable
-        }
-    }
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidTextPayload:
-            return "The incoming text payload is missing or invalid."
-        case .missingImagePath:
-            return "The incoming image has no storage path."
-        case .unsupportedKind(let kind):
-            return "Unsupported incoming clipboard kind: \(kind)."
-        case .unsupportedPayloadVersion(let version):
-            return "Clipboard payload version \(version) requires a newer ClipSync build."
-        case .corruptPayload:
-            return "The encrypted clipboard payload is corrupt or cannot be authenticated."
-        case .localPersistenceFailed:
-            return "The incoming clipboard item could not be saved locally."
-        case .permanentFailureRequiresAcknowledgement:
-            return "A corrupt or incompatible clipboard item requires acknowledgement before catch-up can continue."
-        case .retryScheduled(let date):
-            return "The incoming clipboard item is scheduled to retry at \(date.formatted())."
         }
     }
 }

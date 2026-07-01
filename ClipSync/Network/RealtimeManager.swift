@@ -10,6 +10,53 @@ public enum RealtimeConnectionState: Equatable {
     case actionRequired(String)
 }
 
+struct RealtimeReconnectPlan: Equatable {
+    let attempt: Int
+    let delay: TimeInterval
+}
+
+struct RealtimeLifecycleMachine {
+    private(set) var state: RealtimeConnectionState = .idle
+    private(set) var wantsConnection = false
+    private(set) var reconnectAttempt = 0
+
+    mutating func start() -> RealtimeConnectionState {
+        wantsConnection = true
+        reconnectAttempt = 0
+        state = .connecting
+        return state
+    }
+
+    mutating func connected() -> RealtimeConnectionState {
+        reconnectAttempt = 0
+        state = .live
+        return state
+    }
+
+    mutating func beginReconnect() -> RealtimeReconnectPlan? {
+        guard wantsConnection else { return nil }
+        reconnectAttempt += 1
+        state = .reconnecting(attempt: reconnectAttempt)
+        return RealtimeReconnectPlan(
+            attempt: reconnectAttempt,
+            delay: min(30, max(1, TimeInterval(1 << min(reconnectAttempt - 1, 5))))
+        )
+    }
+
+    mutating func requireAction(_ message: String) -> RealtimeConnectionState {
+        wantsConnection = false
+        state = .actionRequired(message)
+        return state
+    }
+
+    mutating func stop() -> RealtimeConnectionState {
+        wantsConnection = false
+        reconnectAttempt = 0
+        state = .idle
+        return state
+    }
+}
+
 @MainActor
 public final class RealtimeManager: ObservableObject {
     @Published public var isSubscribed = false
@@ -17,8 +64,7 @@ public final class RealtimeManager: ObservableObject {
     
     private var channel: RealtimeChannelV2?
     private var channelId: String?
-    private var shouldReconnect = false
-    private var reconnectAttempts = 0
+    private var lifecycle = RealtimeLifecycleMachine()
     private var reconnectTask: Task<Void, Never>?
     private var clientStatusSubscription: RealtimeSubscription?
     private var statusSubscription: RealtimeSubscription?
@@ -34,11 +80,10 @@ public final class RealtimeManager: ObservableObject {
     
     public func subscribe(channelId: String) async throws {
         self.channelId = channelId
-        self.shouldReconnect = true
         reconnectTask?.cancel()
         reconnectTask = nil
         
-        setConnectionState(.connecting)
+        setConnectionState(lifecycle.start())
         do {
             try await openChannel(channelId: channelId, isReconnect: false)
         } catch {
@@ -132,8 +177,7 @@ public final class RealtimeManager: ObservableObject {
         try await newChannel.subscribeWithError()
         self.channel = newChannel
         self.isSubscribed = true
-        self.reconnectAttempts = 0
-        setConnectionState(.live)
+        setConnectionState(lifecycle.connected())
         
         if isReconnect {
             AppLogger.shared.info("Realtime reconnected", category: .network)
@@ -142,7 +186,6 @@ public final class RealtimeManager: ObservableObject {
     }
     
     public func unsubscribe() async {
-        shouldReconnect = false
         subscriptionGeneration += 1
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -158,7 +201,7 @@ public final class RealtimeManager: ObservableObject {
         self.channel = nil
         self.isSubscribed = false
         self.channelId = nil
-        setConnectionState(.idle)
+        setConnectionState(lifecycle.stop())
     }
     
     private func handleStatusChange(_ status: RealtimeChannelStatus, generation: Int) {
@@ -169,15 +212,14 @@ public final class RealtimeManager: ObservableObject {
         if status == .subscribed {
             reconnectTask?.cancel()
             reconnectTask = nil
-            reconnectAttempts = 0
-            setConnectionState(.live)
-        } else if status == .unsubscribed, shouldReconnect, wasSubscribed {
+            setConnectionState(lifecycle.connected())
+        } else if status == .unsubscribed, lifecycle.wantsConnection, wasSubscribed {
             scheduleReconnect()
         }
     }
 
     private func handleClientStatusChange(_ status: RealtimeClientStatus, generation: Int) {
-        guard generation == subscriptionGeneration, shouldReconnect else { return }
+        guard generation == subscriptionGeneration, lifecycle.wantsConnection else { return }
         switch status {
         case .connected:
             break
@@ -200,18 +242,17 @@ public final class RealtimeManager: ObservableObject {
     }
     
     private func scheduleReconnect() {
-        guard reconnectTask == nil, let channelId else { return }
-        
-        reconnectAttempts += 1
-        let delaySeconds = min(30, max(1, 1 << min(reconnectAttempts - 1, 5)))
-        setConnectionState(.reconnecting(attempt: reconnectAttempts))
+        guard reconnectTask == nil, let channelId,
+              let plan = lifecycle.beginReconnect() else { return }
+
+        setConnectionState(lifecycle.state)
         AppLogger.shared.warning(
-            "Realtime disconnected, reconnecting in \(delaySeconds)s",
+            "Realtime disconnected, reconnecting in \(Int(plan.delay))s",
             category: .network
         )
         
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            try? await Task.sleep(for: .seconds(plan.delay))
             guard !Task.isCancelled else { return }
             
             await MainActor.run {
@@ -231,7 +272,6 @@ public final class RealtimeManager: ObservableObject {
 
     private func handleConnectionFailure(_ error: Error) {
         if RealtimeConnectionPolicy.isActionRequired(error) {
-            shouldReconnect = false
             reconnectTask?.cancel()
             reconnectTask = nil
             clientStatusSubscription?.cancel()
@@ -240,7 +280,7 @@ public final class RealtimeManager: ObservableObject {
             statusSubscription = nil
             changeSubscriptions.forEach { $0.cancel() }
             changeSubscriptions.removeAll()
-            setConnectionState(.actionRequired(error.localizedDescription))
+            setConnectionState(lifecycle.requireAction(error.localizedDescription))
         } else {
             scheduleReconnect()
         }

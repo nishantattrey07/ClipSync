@@ -14,6 +14,18 @@ public enum CryptoError: Error {
     case decryptionFailed
 }
 
+enum KeyDerivationContractV1 {
+    static let argonIterations = 3
+    static let argonMemoryKiB = 65_536
+    static let argonParallelism = 1
+    static let outputByteCount = 32
+    static let deterministicSaltByteCount = 16
+    static let hkdfSalt = "clipsync-v1"
+    static let channelInfo = "channel-id"
+    static let encryptionInfo = "encryption"
+    static let hmacInfo = "content-hmac"
+}
+
 public final class KeyDerivation {
     /// Derives all keys from a user passphrase.
     /// This is an expensive operation (~1-2s) — call once on setup, cache result.
@@ -32,7 +44,7 @@ public final class KeyDerivation {
         
         // 1. Deterministic salt = SHA-256(secret)[0..15]
         let secretHash = SHA256.hash(data: secretData)
-        let saltData = Data(secretHash.prefix(16))
+        let saltData = Data(secretHash.prefix(KeyDerivationContractV1.deterministicSaltByteCount))
         let salt = Salt(bytes: saltData)
         
         // 2. master_key = Argon2id(secret, salt, t=3, m=64MB, p=1, len=32)
@@ -40,19 +52,19 @@ public final class KeyDerivation {
         let result = try Argon2Swift.hashPasswordBytes(
             password: secretData,
             salt: salt,
-            iterations: 3,
-            memory: 65536,
-            parallelism: 1,
-            length: 32,
+            iterations: KeyDerivationContractV1.argonIterations,
+            memory: KeyDerivationContractV1.argonMemoryKiB,
+            parallelism: KeyDerivationContractV1.argonParallelism,
+            length: KeyDerivationContractV1.outputByteCount,
             type: .id
         )
         let masterKeyData = result.hashData()
         
         // Prepare info strings for HKDF
-        guard let channelIdInfo = "channel-id".data(using: .utf8),
-              let encInfo = "encryption".data(using: .utf8),
-              let hmacInfo = "content-hmac".data(using: .utf8),
-              let hkdfSalt = "clipsync-v1".data(using: .utf8) else {
+        guard let channelIdInfo = KeyDerivationContractV1.channelInfo.data(using: .utf8),
+              let encInfo = KeyDerivationContractV1.encryptionInfo.data(using: .utf8),
+              let hmacInfo = KeyDerivationContractV1.hmacInfo.data(using: .utf8),
+              let hkdfSalt = KeyDerivationContractV1.hkdfSalt.data(using: .utf8) else {
             throw CryptoError.invalidString
         }
         
@@ -63,7 +75,7 @@ public final class KeyDerivation {
             inputKeyMaterial: masterSymmetricKey,
             salt: hkdfSalt,
             info: channelIdInfo,
-            outputByteCount: 32
+            outputByteCount: KeyDerivationContractV1.outputByteCount
         )
         let channelId = channelIdKey.withUnsafeBytes { Array($0) }.map { String(format: "%02x", $0) }.joined()
         
@@ -72,7 +84,7 @@ public final class KeyDerivation {
             inputKeyMaterial: masterSymmetricKey,
             salt: hkdfSalt,
             info: encInfo,
-            outputByteCount: 32
+            outputByteCount: KeyDerivationContractV1.outputByteCount
         )
         
         // 5. hmac_key = HKDF(master_key, salt="clipsync-v1", info="content-hmac", 32)
@@ -80,7 +92,7 @@ public final class KeyDerivation {
             inputKeyMaterial: masterSymmetricKey,
             salt: hkdfSalt,
             info: hmacInfo,
-            outputByteCount: 32
+            outputByteCount: KeyDerivationContractV1.outputByteCount
         )
         
         return DerivedKeys(

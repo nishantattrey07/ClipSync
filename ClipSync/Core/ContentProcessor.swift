@@ -161,6 +161,47 @@ public final class ContentProcessor {
         }.value
     }
 
+    /// Validates decrypted cloud bytes before they can become durable clipboard data.
+    /// A thumbnail is returned only when the bytes are a bounded, decodable image and
+    /// their declared MIME type agrees with the format detected by ImageIO.
+    nonisolated static func validateInboundImage(
+        _ data: Data,
+        mimeType: String?
+    ) -> Data? {
+        guard let declaredMIME = mimeType?.lowercased(),
+              declaredMIME == "image/png" || declaredMIME == "image/jpeg",
+              let source = validatedImageSource(data),
+              let sourceType = CGImageSourceGetType(source),
+              let detectedType = UTType(sourceType as String),
+              detectedType.conforms(to: .image),
+              detectedType.preferredMIMEType?.lowercased() == declaredMIME,
+              CGImageSourceCreateImageAtIndex(source, 0, [
+                  kCGImageSourceShouldCache: false
+              ] as CFDictionary) != nil,
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 256,
+                  kCGImageSourceShouldCacheImmediately: false
+              ] as CFDictionary) else {
+            return nil
+        }
+        return encode(
+            thumbnail,
+            type: UTType.jpeg.identifier as CFString,
+            properties: [kCGImageDestinationLossyCompressionQuality: 0.7]
+        )
+    }
+
+    nonisolated static func validateInboundImageAsync(
+        _ data: Data,
+        mimeType: String?
+    ) async -> Data? {
+        await Task.detached(priority: .utility) {
+            validateInboundImage(data, mimeType: mimeType)
+        }.value
+    }
+
     nonisolated private static func encode(
         _ image: CGImage,
         type: CFString,

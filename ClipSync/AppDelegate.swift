@@ -123,10 +123,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func showPopover(_ sender: AnyObject?) {
-        if let button = statusItem.button {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
-            activateApp()
-        }
+        guard let button = statusItem.button else { return }
+
+        // A menu-bar app can still be inactive when its status item receives the
+        // click. Activate before SwiftUI performs the popover's first render, then
+        // make the popover key so controls never start in the disabled appearance.
+        activateApp()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
+        popover.contentViewController?.view.window?.makeKey()
     }
     
     func closePopover(_ sender: AnyObject?) {

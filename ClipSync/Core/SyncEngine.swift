@@ -534,9 +534,15 @@ public final class SyncEngine: ObservableObject {
         context: ModelContext,
         channelId: String
     ) -> LocalClipboardItem? {
-        let descriptor = FetchDescriptor<LocalClipboardItem>(sortBy: [
-            SortDescriptor(\.timestamp, order: .forward)
-        ])
+        let pending = OutboundSyncState.pending.persistedValue
+        let retryWaiting = OutboundSyncState.retryWaiting.persistedValue
+        let descriptor = FetchDescriptor<LocalClipboardItem>(
+            predicate: #Predicate { item in
+                item.isFromThisDevice
+                    && (item.syncState == pending || item.syncState == retryWaiting)
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+        )
         let items: [LocalClipboardItem]
         do {
             items = try context.fetch(descriptor)
@@ -563,7 +569,10 @@ public final class SyncEngine: ObservableObject {
               outboundRetryTask == nil,
               let context = modelContext,
               let channelId = appState.derivedKeys?.channelId else { return }
-        let descriptor = FetchDescriptor<LocalClipboardItem>()
+        let retryWaiting = OutboundSyncState.retryWaiting.persistedValue
+        let descriptor = FetchDescriptor<LocalClipboardItem>(
+            predicate: #Predicate { $0.syncState == retryWaiting }
+        )
         let items: [LocalClipboardItem]
         do {
             items = try context.fetch(descriptor)
@@ -591,7 +600,16 @@ public final class SyncEngine: ObservableObject {
 
     func recoverInterruptedUploads() {
         guard let context = modelContext else { return }
-        let descriptor = FetchDescriptor<LocalClipboardItem>()
+        let uploading = OutboundSyncState.uploading.persistedValue
+        let legacySyncing = OutboundSyncState.legacySyncing.persistedValue
+        let legacyFailed = OutboundSyncState.legacyFailed.persistedValue
+        let descriptor = FetchDescriptor<LocalClipboardItem>(
+            predicate: #Predicate { item in
+                item.syncState == uploading
+                    || item.syncState == legacySyncing
+                    || item.syncState == legacyFailed
+            }
+        )
         let items: [LocalClipboardItem]
         do {
             items = try context.fetch(descriptor)
@@ -654,6 +672,14 @@ public final class SyncEngine: ObservableObject {
         guard let context = modelContext,
               let item = fetchLocalItem(id: itemId, context: context),
               item.outboundState != .synced else { return false }
+        switch item.outboundState {
+        case .uploading:
+            return false
+        case .pending:
+            return true
+        default:
+            break
+        }
         guard applyTransition(.queueAutomatic, to: item) else { return false }
         if item.pendingChannelId == nil {
             item.pendingChannelId = appState.derivedKeys?.channelId

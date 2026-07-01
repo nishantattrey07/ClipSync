@@ -34,7 +34,6 @@ struct ContentView: View {
     @ObservedObject private var appState = AppState.shared
     @ObservedObject var syncEngine: SyncEngine
     @State private var selection: SettingsDestination? = .general
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     private var connectionPresentation: ConnectionPresentation {
         .resolve(
@@ -45,7 +44,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView {
             VStack(spacing: 0) {
                 List(SettingsDestination.allCases, selection: $selection) { destination in
                     Label(destination.title, systemImage: destination.icon)
@@ -88,18 +87,6 @@ struct ContentView: View {
             detailView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
-        }
-        .toolbar(removing: .sidebarToggle)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: toggleSidebar) {
-                    Image(systemName: "sidebar.leading")
-                }
-                .keyboardShortcut("s", modifiers: [.command, .control])
-                .help(sidebarIsVisible ? "Hide Sidebar" : "Show Sidebar")
-                .accessibilityLabel(sidebarIsVisible ? "Hide Sidebar" : "Show Sidebar")
-                .accessibilityValue(sidebarIsVisible ? "Visible" : "Hidden")
-            }
         }
         .frame(minWidth: 760, minHeight: 560)
         .onAppear(perform: selectInitialDestination)
@@ -161,13 +148,6 @@ struct ContentView: View {
         }
     }
 
-    private var sidebarIsVisible: Bool {
-        columnVisibility != .detailOnly
-    }
-
-    private func toggleSidebar() {
-        columnVisibility = sidebarIsVisible ? .detailOnly : .all
-    }
 }
 
 #Preview {

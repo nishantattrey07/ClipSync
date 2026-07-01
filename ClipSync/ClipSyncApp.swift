@@ -149,17 +149,6 @@ class AppDependencies {
                 dedupMatch = hashMatches?.first
             }
 
-            // Older releases switched between SHA-256 and HMAC hashes depending on
-            // connection state. Compare the stored bytes as a migration-free fallback.
-            if dedupMatch == nil, let rawData = localItem.rawData {
-                let kind = localItem.kind
-                let candidates = try? context.fetch(
-                    FetchDescriptor<LocalClipboardItem>(
-                        predicate: #Predicate { $0.kind == kind })
-                )
-                dedupMatch = candidates?.first { $0.rawData == rawData }
-            }
-
             if let match = dedupMatch {
                 match.contentHash = localItem.contentHash ?? match.contentHash
                 match.timestamp = max(match.timestamp, localItem.timestamp)

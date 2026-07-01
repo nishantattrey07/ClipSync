@@ -56,6 +56,21 @@ public final class AppState: ObservableObject {
                     // Validate connection before marking as connected
                     let validation = try await SupabaseManager.shared.validate()
                     guard !Task.isCancelled else { return }
+                    let keys = try KeyDerivation.deriveKeys(from: secret)
+                    DeviceDirectoryStore.shared.configure(keys: keys)
+                    self.derivedKeys = keys
+
+                    // Saved credentials remain configured while the network is
+                    // unavailable. Realtime owns reconnect/backoff; an offline Mac
+                    // must not be sent through configuration recovery.
+                    guard validation.projectReachable else {
+                        self.state = .configured
+                        AppLogger.shared.warning(
+                            "Supabase is currently unreachable; retaining saved configuration for reconnect",
+                            category: .network
+                        )
+                        return
+                    }
                     guard validation.isFullyValid else {
                         throw NSError(
                             domain: "ValidationFailed",
@@ -66,14 +81,11 @@ public final class AppState: ObservableObject {
                         )
                     }
                     
-                    let keys = try KeyDerivation.deriveKeys(from: secret)
-                    DeviceDirectoryStore.shared.configure(keys: keys)
                     try await DeviceDirectoryStore.shared.registerCurrentDevice(
                         ownerName: Preferences.shared.deviceName
                     )
                     try await DeviceDirectoryStore.shared.refresh()
 
-                    self.derivedKeys = keys
                     self.state = .configured
                     AppLogger.shared.info("Successfully configured and connected.", category: .general)
                 } catch {

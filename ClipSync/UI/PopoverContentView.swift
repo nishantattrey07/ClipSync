@@ -19,6 +19,35 @@ private struct SharedDayGroup: Identifiable {
     let items: [SharedClipboardItem]
 }
 
+struct ImageHoverPreview: Identifiable {
+    let id = UUID()
+    let image: NSImage
+
+    static func decode(_ data: Data?) -> ImageHoverPreview? {
+        guard let data,
+              let image = NSImage(data: data),
+              image.isValid,
+              image.size.width > 0,
+              image.size.height > 0,
+              image.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil else {
+            return nil
+        }
+        return ImageHoverPreview(image: image)
+    }
+}
+
+private struct ImageHoverPreviewView: View {
+    let preview: ImageHoverPreview
+
+    var body: some View {
+        Image(nsImage: preview.image)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 320, height: 240)
+            .padding(8)
+    }
+}
+
 private struct LocalAvailabilityFingerprint: Hashable {
     let id: UUID
     let bookmarked: Bool
@@ -178,8 +207,7 @@ public struct PopoverContentView: View {
         guard !searchText.isEmpty else { return items }
         let query = searchText.lowercased()
         return items.filter { item in
-            item.preview.lowercased().contains(query) ||
-            (item.clipboardKind == .text && item.rawData.flatMap({ String(data: $0, encoding: .utf8) })?.lowercased().contains(query) == true)
+            item.preview.lowercased().contains(query)
         }
     }
 
@@ -361,7 +389,7 @@ struct PopoverRowView: View {
     let item: LocalClipboardItem
     @ObservedObject var syncEngine: SyncEngine
     @Environment(\.modelContext) private var modelContext
-    @State private var isHoveringImage = false
+    @State private var imagePreview: ImageHoverPreview?
     @State private var isHoveringRow = false
     @State private var showDeleteConfirmation = false
     
@@ -464,7 +492,7 @@ struct PopoverRowView: View {
     private var rowContent: some View {
         HStack(alignment: .top, spacing: 10) {
             // Only show image if present, use thumbnail if available
-            if item.clipboardKind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
+            if item.clipboardKind == .image, let imageData = item.thumbnailData, let nsImage = NSImage(data: imageData) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -472,22 +500,13 @@ struct PopoverRowView: View {
                     .cornerRadius(6)
                     .clipped()
                     .onHover { hovering in
-                        isHoveringImage = hovering
+                        imagePreview = hovering
+                            ? ImageHoverPreview.decode(item.rawData)
+                                ?? ImageHoverPreview.decode(item.thumbnailData)
+                            : nil
                     }
-                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
-                        if let fullData = item.rawData, let fullImage = NSImage(data: fullData) {
-                            Image(nsImage: fullImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 400, maxHeight: 400)
-                                .padding()
-                        } else {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 400, maxHeight: 400)
-                                .padding()
-                        }
+                    .popover(item: $imagePreview, arrowEdge: .leading) { preview in
+                        ImageHoverPreviewView(preview: preview)
                     }
             } else if item.kind != "image", let color = cachedDetectedColor {
                 RoundedRectangle(cornerRadius: 6)
@@ -866,9 +885,9 @@ struct CloudRowView: View {
     @ObservedObject var syncEngine: SyncEngine
     @ObservedObject var localAvailability: SharedLocalAvailabilityIndex
     @ObservedObject private var directory = DeviceDirectoryStore.shared
-    @State private var isHoveringImage = false
+    @State private var imagePreview: ImageHoverPreview?
     @State private var isHoveringRow = false
-    @State private var fullImageData: Data?
+    @State private var previewLoadTask: Task<Void, Never>?
     @State private var isBookmarking = false
 
     private var detectedURL: URL? {
@@ -896,23 +915,25 @@ struct CloudRowView: View {
                     .cornerRadius(6)
                     .clipped()
                     .onHover { hovering in
-                        isHoveringImage = hovering
-                        if hovering, fullImageData == nil {
-                            Task {
-                                fullImageData = try? await SharedItemsStore.shared
-                                    .ensureFullContent(id: item.id).rawData
-                            }
+                        previewLoadTask?.cancel()
+                        previewLoadTask = nil
+                        guard hovering else {
+                            imagePreview = nil
+                            return
+                        }
+                        if let preview = ImageHoverPreview.decode(item.rawData) {
+                            imagePreview = preview
+                            return
+                        }
+                        previewLoadTask = Task {
+                            let data = try? await SharedItemsStore.shared
+                                .ensureFullContent(id: item.id).rawData
+                            guard !Task.isCancelled else { return }
+                            imagePreview = ImageHoverPreview.decode(data)
                         }
                     }
-                    .popover(isPresented: $isHoveringImage, arrowEdge: .leading) {
-                        if let fullData = fullImageData ?? item.rawData,
-                           let fullImage = NSImage(data: fullData) {
-                            Image(nsImage: fullImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 400, maxHeight: 400)
-                                .padding()
-                        }
+                    .popover(item: $imagePreview, arrowEdge: .leading) { preview in
+                        ImageHoverPreviewView(preview: preview)
                     }
             }
             
@@ -1003,6 +1024,10 @@ struct CloudRowView: View {
             copyItem()
         }
         .onKeyPress(.return, action: copyItemFromKeyboard)
+        .onDisappear {
+            previewLoadTask?.cancel()
+            previewLoadTask = nil
+        }
     }
 
     private func copyItem() {

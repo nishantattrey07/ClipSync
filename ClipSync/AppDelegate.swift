@@ -31,7 +31,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         self.modelContainer = AppDependencies.shared.modelContainer
         self.setPopoverContent(syncEngine: AppDependencies.shared.syncEngine, appState: AppDependencies.shared.appState)
         
-        NotificationCenter.default.addObserver(forName: NSNotification.Name("closePopover"), object: nil, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: .closePopover, object: nil, queue: .main) { [weak self] _ in
             self?.popover?.performClose(nil)
         }
         

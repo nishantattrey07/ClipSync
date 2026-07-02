@@ -8,6 +8,7 @@ struct PopoverRowView: View {
     @State private var imagePreview: ImageHoverPreview?
     @State private var isHoveringRow = false
     @State private var showDeleteConfirmation = false
+    @State private var deletionErrorMessage: String?
     
     private let cachedFullText: String
     private let cachedDetectedURL: URL?
@@ -299,19 +300,35 @@ struct PopoverRowView: View {
         } message: {
             Text("This removes the local copy. Already-synced cloud history is unchanged.")
         }
+        .alert(
+            "Couldn’t Delete Item",
+            isPresented: Binding(
+                get: { deletionErrorMessage != nil },
+                set: { if !$0 { deletionErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { deletionErrorMessage = nil }
+        } message: {
+            Text(deletionErrorMessage ?? "ClipSync could not delete this item.")
+        }
     }
 
     private func deleteItem() {
         syncEngine.cancelSync(itemId: item.id)
         let itemId = item.id
-        guard let freshItem = try? modelContext.fetch(
-            FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
-        ).first else { return }
-        modelContext.delete(freshItem)
         do {
+            guard let freshItem = try modelContext.fetch(
+                FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
+            ).first else {
+                deletionErrorMessage = "This item is no longer present in local history."
+                return
+            }
+            modelContext.delete(freshItem)
             try modelContext.save()
         } catch {
+            modelContext.rollback()
             AppLogger.shared.error("Failed to delete clipboard item", category: .database, error: error)
+            deletionErrorMessage = "ClipSync couldn’t update local history: \(error.localizedDescription)"
         }
     }
 

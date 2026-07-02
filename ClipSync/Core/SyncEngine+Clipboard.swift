@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import SwiftData
 
 @MainActor
@@ -13,7 +12,7 @@ extension SyncEngine {
         } else if item.clipboardKind == .image, let rawData = item.rawData {
             clipboardMonitor.writeToClipboard(.image(data: rawData, mimeType: item.mimeType ?? "image/jpeg", thumbnailData: item.thumbnailData))
         }
-        notificationCenter.post(name: NSNotification.Name("closePopover"), object: nil)
+        notificationCenter.post(name: .closePopover, object: nil)
     }
 
     public func copySensitiveTextToClipboard(_ text: String) {
@@ -114,7 +113,7 @@ extension SyncEngine {
             if copied {
                 activeItemId = id
                 notificationCenter.post(
-                    name: NSNotification.Name("closePopover"),
+                    name: .closePopover,
                     object: nil
                 )
             }
@@ -147,7 +146,7 @@ extension SyncEngine {
                 timestamp: item.timestamp,
                 isFromThisDevice: item.deviceId == deviceIdentityStore.deviceId,
                 syncState: .synced,
-                contentHash: item.rawData.flatMap(Self.stableContentHash),
+                contentHash: item.rawData.map(LocalClipboardItemFactory.stableHash),
                 isBookmarked: true,
                 rawData: item.rawData,
                 thumbnailData: item.thumbnailData,
@@ -214,9 +213,5 @@ extension SyncEngine {
         guard let persisted = cursorStore.load(channelId: item.channelId) else { return false }
         return persisted.channelId == cursor.channelId
             && !CatchUpManager.isNewer(timestamp: item.createdAt, id: item.id, than: persisted)
-    }
-
-    nonisolated static func stableContentHash(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }

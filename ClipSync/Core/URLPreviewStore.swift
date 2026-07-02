@@ -503,11 +503,13 @@ public final class URLPreviewStore: ObservableObject {
         url.absoluteString
     }
 
+#if DEBUG
     var cacheCountForTesting: Int { cache.count }
 
     func insertForTesting(_ metadata: URLPreviewMetadata, key: String, now: Date) {
         insert(metadata, forKey: key, now: now)
     }
+#endif
 }
 
 enum URLPreviewError: LocalizedError {

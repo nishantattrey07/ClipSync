@@ -290,11 +290,13 @@ public final class SharedItemsStore: ObservableObject {
         }
     }
 
+#if DEBUG
     func mergeForTesting(_ item: SharedClipboardItem) {
         merge(item)
     }
 
     var queryGenerationForTesting: UInt64 { queryGeneration }
+#endif
 
     private func invalidateQuery() {
         queryGeneration &+= 1

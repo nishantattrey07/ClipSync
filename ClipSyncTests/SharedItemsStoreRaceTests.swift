@@ -102,8 +102,9 @@ final class SharedItemsStoreRaceTests: XCTestCase {
         await store.loadNextPage()
         XCTAssertEqual(store.items.count, 51)
         XCTAssertFalse(store.hasMore)
+        let requestedBoundaries = await repository.requestedBoundaries
         XCTAssertEqual(
-            repository.requestedBoundaries,
+            requestedBoundaries,
             [nil, ServerDate.microseconds(since1970: records[49].createdAt)]
         )
     }
@@ -239,8 +240,7 @@ final class SharedItemsStoreRaceTests: XCTestCase {
     }
 }
 
-@MainActor
-private final class PagingClipboardRepository: ClipboardRepositoryProtocol {
+private actor PagingClipboardRepository: ClipboardRepositoryProtocol {
     private let records: [ClipboardItemRecord]
     private(set) var requestedBoundaries: [Int64?] = []
 

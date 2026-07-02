@@ -157,6 +157,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     
+    @MainActor
     @objc func openSettings() {
         if settingsWindow == nil {
             guard let container = modelContainer else { return }
@@ -184,6 +185,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         popover.performClose(nil)
     }
     
+    @MainActor
     @objc func clearAllHistory() {
         let alert = NSAlert()
         alert.messageText = "Clear All Clipboard History?"

@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import ClipSync
 
+@MainActor
 final class SyncCursorStoreTests: XCTestCase {
     func testLegacyCursorIsArchivedAndForcesFullReconciliation() throws {
         let fixture = makeDefaults()

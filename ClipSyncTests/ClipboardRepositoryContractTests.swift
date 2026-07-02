@@ -86,10 +86,12 @@ final class ClipboardRepositoryContractTests: XCTestCase {
 
         let result = try await manager.nextPage(channelId: channelId, after: nil)
         XCTAssertEqual(result.map(\.id), [first.id, second.id])
-        XCTAssertEqual(repository.requestedChannelId, channelId)
-        XCTAssertEqual(repository.requestedLimit, 50)
+        let requestedChannelId = await repository.requestedChannelId
+        let requestedLimit = await repository.requestedLimit
+        XCTAssertEqual(requestedChannelId, channelId)
+        XCTAssertEqual(requestedLimit, 50)
 
-        repository.records = [second, first]
+        await repository.setRecords([second, first])
         await XCTAssertThrowsErrorAsync {
             _ = try await manager.nextPage(channelId: channelId, after: nil)
         }
@@ -107,13 +109,16 @@ final class ClipboardRepositoryContractTests: XCTestCase {
     }
 }
 
-@MainActor
-private final class CatchUpRepositoryStub: CatchUpRepositoryProtocol {
+private actor CatchUpRepositoryStub: CatchUpRepositoryProtocol {
     var records: [ClipboardItemRecord]
     var requestedChannelId: String?
     var requestedLimit: Int?
 
     init(records: [ClipboardItemRecord]) {
+        self.records = records
+    }
+
+    func setRecords(_ records: [ClipboardItemRecord]) {
         self.records = records
     }
 
@@ -143,4 +148,3 @@ private extension XCTestCase {
         }
     }
 }
-

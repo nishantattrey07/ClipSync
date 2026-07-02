@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import ClipSync
 
+@MainActor
 final class InboundItemJournalTests: XCTestCase {
     func testSuccessfulLaterRecordDoesNotEraseFailedEarlierRecordAcrossRestart() throws {
         let fileURL = try journalURL()

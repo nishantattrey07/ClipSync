@@ -128,7 +128,7 @@ public final class DeviceIdentityStore: ObservableObject {
         return created
     }
 
-    static func validate(_ identity: DeviceIdentity) throws -> DeviceIdentity {
+    nonisolated static func validate(_ identity: DeviceIdentity) throws -> DeviceIdentity {
         guard identity.secret.count == 43,
               identity.secret.allSatisfy({
                   $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
@@ -138,7 +138,7 @@ public final class DeviceIdentityStore: ObservableObject {
         return identity
     }
 
-    static func identity(from envelope: DeviceIdentityEnvelope) throws -> DeviceIdentity {
+    nonisolated static func identity(from envelope: DeviceIdentityEnvelope) throws -> DeviceIdentity {
         guard envelope.version == DeviceIdentityEnvelope.currentVersion else {
             throw DeviceIdentityError.unsupportedVersion(envelope.version)
         }

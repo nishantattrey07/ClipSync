@@ -11,8 +11,19 @@
 		AF24DE922FC733B400C8252A /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = AF24DE912FC733B400C8252A /* Supabase */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		B10000082FC72B3E00C8252A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AF24DE592FC72B3E00C8252A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AF24DE602FC72B3E00C8252A;
+			remoteInfo = ClipSync;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		AF24DE612FC72B3E00C8252A /* ClipSync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000012FC72B3E00C8252A /* ClipSyncTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ClipSyncTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -34,6 +45,11 @@
 			path = ClipSync;
 			sourceTree = "<group>";
 		};
+		B10000022FC72B3E00C8252A /* ClipSyncTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ClipSyncTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,6 +62,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B10000042FC72B3E00C8252A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -53,6 +76,7 @@
 			isa = PBXGroup;
 			children = (
 				AF24DE632FC72B3E00C8252A /* ClipSync */,
+				B10000022FC72B3E00C8252A /* ClipSyncTests */,
 				AF24DE902FC733B400C8252A /* Frameworks */,
 				AF24DE622FC72B3E00C8252A /* Products */,
 			);
@@ -62,6 +86,7 @@
 			isa = PBXGroup;
 			children = (
 				AF24DE612FC72B3E00C8252A /* ClipSync.app */,
+				B10000012FC72B3E00C8252A /* ClipSyncTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -100,6 +125,29 @@
 			productReference = AF24DE612FC72B3E00C8252A /* ClipSync.app */;
 			productType = "com.apple.product-type.application";
 		};
+		B10000072FC72B3E00C8252A /* ClipSyncTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B100000D2FC72B3E00C8252A /* Build configuration list for PBXNativeTarget "ClipSyncTests" */;
+			buildPhases = (
+				B10000032FC72B3E00C8252A /* Sources */,
+				B10000042FC72B3E00C8252A /* Frameworks */,
+				B10000052FC72B3E00C8252A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B10000092FC72B3E00C8252A /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B10000022FC72B3E00C8252A /* ClipSyncTests */,
+			);
+			name = ClipSyncTests;
+			packageProductDependencies = (
+			);
+			productName = ClipSyncTests;
+			productReference = B10000012FC72B3E00C8252A /* ClipSyncTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -112,6 +160,10 @@
 				TargetAttributes = {
 					AF24DE602FC72B3E00C8252A = {
 						CreatedOnToolsVersion = 26.2;
+					};
+					B10000072FC72B3E00C8252A = {
+						CreatedOnToolsVersion = 26.2;
+						TestTargetID = AF24DE602FC72B3E00C8252A;
 					};
 				};
 			};
@@ -134,12 +186,20 @@
 			projectRoot = "";
 			targets = (
 				AF24DE602FC72B3E00C8252A /* ClipSync */,
+				B10000072FC72B3E00C8252A /* ClipSyncTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		AF24DE5F2FC72B3E00C8252A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B10000052FC72B3E00C8252A /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -156,7 +216,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B10000032FC72B3E00C8252A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B10000092FC72B3E00C8252A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AF24DE602FC72B3E00C8252A /* ClipSync */;
+			targetProxy = B10000082FC72B3E00C8252A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		AF24DE6A2FC72B3F00C8252A /* Debug */ = {
@@ -212,7 +287,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.2;
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -269,7 +344,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.2;
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;
@@ -292,7 +367,7 @@
 				INFOPLIST_FILE = ClipSync/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Nishant Attrey";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -326,7 +401,7 @@
 				INFOPLIST_FILE = ClipSync/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Nishant Attrey";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -342,6 +417,36 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B100000B2FC72B3E00C8252A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nishantattrey.ClipSyncTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ClipSync.app/Contents/MacOS/ClipSync";
+			};
+			name = Debug;
+		};
+		B100000C2FC72B3E00C8252A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
+				PRODUCT_BUNDLE_IDENTIFIER = com.nishantattrey.ClipSyncTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ClipSync.app/Contents/MacOS/ClipSync";
 			};
 			name = Release;
 		};
@@ -366,6 +471,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		B100000D2FC72B3E00C8252A /* Build configuration list for PBXNativeTarget "ClipSyncTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B100000B2FC72B3E00C8252A /* Debug */,
+				B100000C2FC72B3E00C8252A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -381,8 +495,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/tmthecoder/Argon2Swift.git";
 			requirement = {
-				branch = main;
-				kind = branch;
+				kind = revision;
+				revision = 53543623fefe68461b7eeea03d7f96677c2fd76d;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

@@ -52,7 +52,7 @@ The deferred organization authorization design is documented in [`SELF_HOSTED_AU
 ## Getting Started
 
 ### Prerequisites
-- macOS 14.0+
+- macOS 14.6+
 - Xcode 15.0+
 - A [Supabase](https://supabase.com) Project
 

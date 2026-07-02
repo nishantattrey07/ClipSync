@@ -154,8 +154,14 @@ public struct DeviceSettingsView: View {
                                 .frame(minWidth: 240)
                                 .onSubmit(saveOwnerName)
                             Button(isSaving ? "Saving…" : "Save", action: saveOwnerName)
-                                .disabled(isSaving || cleanOwnerName.isEmpty)
+                                .disabled(isSaving || !DeviceNamePolicy.isValid(ownerName))
                         }
+                    }
+
+                    if let validationMessage = ownerNameValidationMessage {
+                        Text(validationMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
 
                     LabeledContent("Device ID") {
@@ -230,8 +236,18 @@ public struct DeviceSettingsView: View {
         ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var ownerNameValidationMessage: String? {
+        guard !ownerName.isEmpty else { return nil }
+        do {
+            _ = try DeviceNamePolicy.validate(ownerName)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     private func saveOwnerName() {
-        guard !cleanOwnerName.isEmpty else { return }
+        guard DeviceNamePolicy.isValid(ownerName) else { return }
         isSaving = true
         result = nil
         Task {

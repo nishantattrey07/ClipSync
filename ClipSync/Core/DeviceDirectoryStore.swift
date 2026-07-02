@@ -47,7 +47,8 @@ public final class DeviceDirectoryStore: ObservableObject {
 
     public func registerCurrentDevice(ownerName: String) async throws {
         guard let keys, let channelId else { throw DeviceDirectoryError.notConfigured }
-        let profile = DeviceProfile.current(ownerName: ownerName)
+        let cleanName = try DeviceNamePolicy.validate(ownerName)
+        let profile = DeviceProfile.current(ownerName: cleanName)
         let ciphertext = try profile.encrypted(using: keys)
         let identity = try DeviceIdentityStore.shared.requireIdentity()
 
@@ -59,7 +60,7 @@ public final class DeviceDirectoryStore: ObservableObject {
             deviceSecret: identity.secret
         )
         merge(record, profile: profile)
-        Preferences.shared.deviceName = ownerName
+        Preferences.shared.deviceName = cleanName
     }
 
     public func refresh() async throws {
@@ -77,9 +78,7 @@ public final class DeviceDirectoryStore: ObservableObject {
     }
 
     public func setOwnerName(_ ownerName: String) async throws {
-        let clean = ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { throw DeviceDirectoryError.emptyName }
-        try await registerCurrentDevice(ownerName: clean)
+        try await registerCurrentDevice(ownerName: ownerName)
     }
 
     public func setAlias(_ alias: String?, for deviceId: UUID) {
@@ -163,12 +162,10 @@ public final class DeviceDirectoryStore: ObservableObject {
 
 public enum DeviceDirectoryError: LocalizedError {
     case notConfigured
-    case emptyName
 
     public var errorDescription: String? {
         switch self {
         case .notConfigured: return "The device directory is not configured."
-        case .emptyName: return "Device name cannot be empty."
         }
     }
 }

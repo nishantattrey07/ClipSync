@@ -396,13 +396,7 @@ enum ServerDate {
         forKey key: Key
     ) throws -> Date {
         let value = try container.decode(String.self, forKey: key)
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) {
-            return date
-        }
-        let standard = ISO8601DateFormatter()
-        if let date = standard.date(from: value) {
+        if let date = parse(value) {
             return date
         }
         throw DecodingError.dataCorruptedError(
@@ -410,6 +404,51 @@ enum ServerDate {
             in: container,
             debugDescription: "Invalid ISO-8601 date: \(value)"
         )
+    }
+
+    private static func parse(_ value: String) -> Date? {
+        let timeZoneStart: String.Index
+        if value.hasSuffix("Z") {
+            timeZoneStart = value.index(before: value.endIndex)
+        } else {
+            guard let separator = value.firstIndex(of: "T"),
+                  let offsetStart = value[separator...].lastIndex(where: { $0 == "+" || $0 == "-" }) else {
+                return nil
+            }
+            timeZoneStart = offsetStart
+        }
+
+        let timestamp = value[..<timeZoneStart]
+        let timeZone = value[timeZoneStart...]
+        let components = timestamp.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard components.count <= 2 else { return nil }
+
+        let fractionalMicroseconds: Int
+        if components.count == 2 {
+            let digits = components[1]
+            guard !digits.isEmpty,
+                  digits.count <= 6,
+                  digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return nil
+            }
+            guard let parsed = Int(digits + String(repeating: "0", count: 6 - digits.count)) else {
+                return nil
+            }
+            fractionalMicroseconds = parsed
+        } else {
+            fractionalMicroseconds = 0
+        }
+
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .iso8601)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.isLenient = false
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        guard let seconds = formatter.date(from: "\(components[0])\(timeZone)") else {
+            return nil
+        }
+        return seconds.addingTimeInterval(TimeInterval(fractionalMicroseconds) / 1_000_000)
     }
 }
 

@@ -72,9 +72,16 @@ public struct SetupView: View {
                     .foregroundColor(secretAssessmentColor(secretAssessment))
 
                 LabeledContent("Device name") {
-                    TextField("This Mac's published name", text: $deviceName)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 320)
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("This Mac's published name", text: $deviceName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 320)
+                        if let message = deviceNameValidationMessage {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
                 }
             }
 
@@ -97,7 +104,7 @@ public struct SetupView: View {
                 projectURL.isEmpty
                     || publishableKey.isEmpty
                     || !secretAssessment.isAccepted
-                    || deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !DeviceNamePolicy.isValid(deviceName)
                     || isConnecting
             )
         }
@@ -109,6 +116,12 @@ public struct SetupView: View {
     }
     
     private func connect() {
+        do {
+            _ = try DeviceNamePolicy.validate(deviceName)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
         guard ChannelSecretPolicy.assess(clipboardSecret).isAccepted else {
             errorMessage = ChannelSecretPolicy.assess(clipboardSecret).message
             return
@@ -136,6 +149,16 @@ public struct SetupView: View {
                 errorMessage = error.localizedDescription
                 isConnecting = false
             }
+        }
+    }
+
+    private var deviceNameValidationMessage: String? {
+        guard !deviceName.isEmpty else { return nil }
+        do {
+            _ = try DeviceNamePolicy.validate(deviceName)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 

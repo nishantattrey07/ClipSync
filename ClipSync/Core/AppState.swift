@@ -102,6 +102,7 @@ public final class AppState: ObservableObject {
     public func configure(url: String, key: String, secret: String, deviceName: String) async throws {
         self.state = .connecting
         _ = try DeviceIdentityStore.shared.requireIdentity()
+        let cleanName = try DeviceNamePolicy.validate(deviceName)
         let assessment = ChannelSecretPolicy.assess(secret)
         guard assessment.isAccepted else {
             self.state = .error(assessment.message)
@@ -133,8 +134,6 @@ public final class AppState: ObservableObject {
             
             // 4. Derive keys
             let keys = try KeyDerivation.deriveKeys(from: secret)
-            let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanName.isEmpty else { throw DeviceDirectoryError.emptyName }
             DeviceDirectoryStore.shared.configure(keys: keys)
             try await DeviceDirectoryStore.shared.registerCurrentDevice(ownerName: cleanName)
             try await DeviceDirectoryStore.shared.refresh()

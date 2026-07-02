@@ -20,7 +20,7 @@ public struct DeviceProfile: Codable, Equatable {
     }
 
     public func encrypted(using keys: DerivedKeys) throws -> String {
-        let data = try JSONEncoder().encode(self)
+        let data = try JSONEncoder().encode(normalized())
         return try Encryption.encrypt(data, using: keys.encryptionKey).base64EncodedString()
     }
 
@@ -29,6 +29,16 @@ public struct DeviceProfile: Codable, Equatable {
             throw CryptoError.invalidString
         }
         let plaintext = try Encryption.decrypt(data, using: keys.encryptionKey)
-        return try JSONDecoder().decode(DeviceProfile.self, from: plaintext)
+        let profile = try JSONDecoder().decode(DeviceProfile.self, from: plaintext)
+        return try profile.normalized()
+    }
+
+    private func normalized() throws -> DeviceProfile {
+        DeviceProfile(
+            ownerName: try DeviceNamePolicy.validate(ownerName),
+            platform: platform,
+            appVersion: appVersion,
+            protocolVersion: protocolVersion
+        )
     }
 }

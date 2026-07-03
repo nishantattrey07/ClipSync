@@ -15,6 +15,20 @@ struct RealtimeReconnectPlan: Equatable {
     let delay: TimeInterval
 }
 
+struct RealtimeChannelOpenGate {
+    private(set) var isOpening = false
+
+    mutating func begin() -> Bool {
+        guard !isOpening else { return false }
+        isOpening = true
+        return true
+    }
+
+    mutating func end() {
+        isOpening = false
+    }
+}
+
 struct RealtimeLifecycleMachine {
     private(set) var state: RealtimeConnectionState = .idle
     private(set) var wantsConnection = false
@@ -70,6 +84,7 @@ public final class RealtimeManager: ObservableObject {
     private var statusSubscription: RealtimeSubscription?
     private var changeSubscriptions: [RealtimeSubscription] = []
     private var subscriptionGeneration = 0
+    private var channelOpenGate = RealtimeChannelOpenGate()
     
     public var onItemReceived: ((ClipboardItemRecord) -> Void)?
     public var onDeviceProfileChanged: ((ClipboardDeviceRecord) -> Void)?
@@ -93,6 +108,9 @@ public final class RealtimeManager: ObservableObject {
     }
     
     private func openChannel(channelId: String, isReconnect: Bool) async throws {
+        guard channelOpenGate.begin() else { return }
+        defer { channelOpenGate.end() }
+
         guard let client = SupabaseManager.shared.client else {
             throw SupabaseError.notInitialized
         }
@@ -242,7 +260,8 @@ public final class RealtimeManager: ObservableObject {
     }
     
     private func scheduleReconnect() {
-        guard reconnectTask == nil, let channelId,
+        guard !channelOpenGate.isOpening,
+              reconnectTask == nil, let channelId,
               let plan = lifecycle.beginReconnect() else { return }
 
         setConnectionState(lifecycle.state)

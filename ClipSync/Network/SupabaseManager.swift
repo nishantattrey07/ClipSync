@@ -4,12 +4,11 @@ import Supabase
 public final class SupabaseManager {
     public static let shared = SupabaseManager()
     
-    private let clientQueue = DispatchQueue(label: "com.clipsync.supabase-manager.client")
     private var storedClient: SupabaseClient?
     
-    public var client: SupabaseClient? {
-        clientQueue.sync { storedClient }
-    }
+    // Access is already serialized by @MainActor (SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor).
+    // A previous DispatchQueue.sync wrapper here caused a main-thread deadlock.
+    public var client: SupabaseClient? { storedClient }
     
     private init() {}
     
@@ -30,9 +29,7 @@ public final class SupabaseManager {
             supabaseKey: anonKey,
             options: options
         )
-        clientQueue.sync {
-            self.storedClient = client
-        }
+        self.storedClient = client
     }
     
     public func validate() async throws -> ValidationResult {

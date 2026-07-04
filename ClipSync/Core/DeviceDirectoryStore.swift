@@ -66,9 +66,28 @@ public final class DeviceDirectoryStore: ObservableObject {
     public func refresh() async throws {
         guard let keys, let channelId else { throw DeviceDirectoryError.notConfigured }
         let records = try await repository.fetchDevices(channelId: channelId)
+        var updatedDevices: [UUID: KnownDevice] = [:]
         for record in records {
-            merge(record, keys: keys)
+            let profile: DeviceProfile?
+            do {
+                if record.profileVersion == DeviceProfile.currentVersion {
+                    profile = try DeviceProfile.decrypt(record.profileCiphertext, using: keys)
+                } else {
+                    profile = nil
+                }
+            } catch {
+                AppLogger.shared.warning("Could not decrypt device profile \(record.deviceId)", category: .general)
+                profile = nil
+            }
+            updatedDevices[record.deviceId] = KnownDevice(
+                id: record.deviceId,
+                profile: profile,
+                profileVersion: record.profileVersion,
+                updatedAt: record.updatedAt
+            )
         }
+        self.devices = updatedDevices
+        persist(devices, key: cacheKey(for: channelId))
         lastError = nil
     }
 

@@ -13,9 +13,9 @@ struct CloudSharedTabView: View {
         VStack(spacing: 0) {
             // Device filter
             if directory.knownDeviceIds.count > 1 {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "desktopcomputer")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundColor(.secondary)
                     Picker("", selection: $selectedDeviceFilter) {
                         Text("All Devices").tag(nil as UUID?)
@@ -30,15 +30,16 @@ struct CloudSharedTabView: View {
                     
                     Button(action: { loadItems(refresh: true) }) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                     }
                     .buttonStyle(.plain)
                     .foregroundColor(.accentColor)
                     .help("Refresh Shared items")
                     .accessibilityLabel("Refresh Shared items")
                 }
-                .padding(.horizontal, 4)
-                .padding(.bottom, 4)
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
             }
             
             cloudContent

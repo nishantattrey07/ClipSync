@@ -78,6 +78,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
         
+        AppDependencies.shared.appState.$isDeviceRegistered
+            .removeDuplicates()
+            .filter { $0 }
+            .receive(on: RunLoop.main)
+            .sink { _ in AppDependencies.shared.syncEngine.deviceRegistrationChanged() }
+            .store(in: &cancellables)
+
         // Create the status item
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         

@@ -152,7 +152,9 @@ struct InboundPayloadDecoder {
             thumbnail = nil
         case .image:
             guard let path = record.imagePath else { throw InboundSyncError.missingImagePath }
-            let encrypted = try await repository.downloadImage(path: path)
+            let encrypted: Data
+            do { encrypted = try await repository.downloadImage(path: path) }
+            catch where SupabaseFailure.isMissingObject(error) { throw InboundSyncError.missingCloudImage }
             do { rawData = try Encryption.decrypt(encrypted, using: keys.encryptionKey) }
             catch { throw InboundSyncError.corruptPayload }
             guard let validated = await ContentProcessor.validateInboundImageAsync(
@@ -186,6 +188,7 @@ enum InboundSyncError: LocalizedError {
     case invalidTextPayload
     case invalidImagePayload
     case missingImagePath
+    case missingCloudImage
     case unsupportedKind(String)
     case unsupportedPayloadVersion(Int16)
     case corruptPayload
@@ -198,7 +201,7 @@ enum InboundSyncError: LocalizedError {
         switch self {
         case .unsupportedKind, .unsupportedPayloadVersion: .incompatible
         case .invalidTextPayload, .invalidImagePayload, .missingImagePath, .corruptPayload: .corrupt
-        case .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled,
+        case .missingCloudImage, .localPersistenceFailed, .permanentFailureRequiresAcknowledgement, .retryScheduled,
              .cursorPersistenceFailed: .retryable
         }
     }
@@ -208,6 +211,7 @@ enum InboundSyncError: LocalizedError {
         case .invalidTextPayload: "The incoming text payload is missing or invalid."
         case .invalidImagePayload: "The incoming image payload is malformed, unsupported, oversized, or does not match its declared MIME type."
         case .missingImagePath: "The incoming image has no storage path."
+        case .missingCloudImage: "This image is no longer in cloud storage."
         case .unsupportedKind(let kind): "Unsupported incoming clipboard kind: \(kind)."
         case .unsupportedPayloadVersion(let version): "Clipboard payload version \(version) requires a newer ClipSync build."
         case .corruptPayload: "The encrypted clipboard payload is corrupt or cannot be authenticated."

@@ -3,6 +3,12 @@ import SwiftUI
 
 public struct InstructionsView: View {
     @State private var showsSQL = false
+    @State private var pendingAction: SQLAction?
+
+    private enum SQLAction {
+        case copy
+        case view
+    }
 
     private var setupSQL: String {
         guard let url = Bundle.main.url(forResource: "database_setup", withExtension: "sql"),
@@ -26,7 +32,7 @@ public struct InstructionsView: View {
                 SetupStep(
                     number: 2,
                     title: "Run the setup SQL",
-                    detail: "Quit older clients and run the bundled script in Supabase SQL Editor. The script resets incompatible cloud schemas."
+                    detail: "Quit older clients and run the bundled script in Supabase SQL Editor. On a project ClipSync already uses, this permanently deletes everything ClipSync has stored there."
                 )
                 SetupStep(
                     number: 3,
@@ -44,19 +50,17 @@ public struct InstructionsView: View {
 
             SettingsSection(
                 "Database Script",
-                detail: "The bundled script is the canonical ClipSync database contract."
+                detail: "For a new project only. Running it again permanently deletes all ClipSync cloud items and devices in that project."
             ) {
                 HStack {
                     Button {
-                        copySQL()
+                        pendingAction = .copy
                     } label: {
                         Label("Copy Setup SQL", systemImage: "doc.on.doc")
                     }
 
                     Button(showsSQL ? "Hide SQL" : "View SQL") {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            showsSQL.toggle()
-                        }
+                        if showsSQL { toggleSQL() } else { pendingAction = .view }
                     }
                 }
 
@@ -78,6 +82,23 @@ public struct InstructionsView: View {
                 }
             }
         }
+        .confirmationDialog(
+            "This script deletes existing cloud data",
+            isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingAction
+        ) { action in
+            Button(action == .copy ? "Copy SQL" : "Show SQL", role: .destructive) {
+                if action == .copy { copySQL() } else { toggleSQL() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Running it on a project ClipSync already uses permanently deletes every ClipSync item and device stored there, for all your devices. Run it only on a new project. Clipboard history saved on this Mac is not affected.")
+        }
+    }
+
+    private func toggleSQL() {
+        withAnimation(.easeInOut(duration: 0.15)) { showsSQL.toggle() }
     }
 
     private func copySQL() {

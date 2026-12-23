@@ -104,14 +104,21 @@ protocol OutboundClipboardRepositoryProtocol: AnyObject {
 public final class ClipboardRepository: ClipboardRepositoryProtocol, CatchUpRepositoryProtocol, OutboundClipboardRepositoryProtocol {
     public static let shared = ClipboardRepository()
 
+    private let fixedClient: SupabaseClient?
+
     private func getClient() throws -> SupabaseClient {
+        if let fixedClient { return fixedClient }
         guard let client = SupabaseManager.shared.client else {
             throw SupabaseError.notInitialized
         }
         return client
     }
 
-    private init() {}
+    /// - Parameter client: A client to use instead of the shared one, for checking new
+    ///   credentials before they are saved.
+    init(client: SupabaseClient? = nil) {
+        fixedClient = client
+    }
 
     public func registerDevice(
         channelId: String,

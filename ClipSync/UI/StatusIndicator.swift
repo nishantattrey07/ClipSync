@@ -151,8 +151,7 @@ public struct StatusIndicator: View {
     }
 
     private func retry() {
-        syncEngine.stop()
-        syncEngine.syncStatus = .idle
+        syncEngine.prepareForRetry()
         appState.checkConfiguration()
     }
 }

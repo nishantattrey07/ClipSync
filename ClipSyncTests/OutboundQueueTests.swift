@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import SwiftData
+import Supabase
 import XCTest
 @testable import ClipSync
 
@@ -523,6 +524,138 @@ final class OutboundQueueTests: XCTestCase {
         XCTAssertTrue(engine.deletedItems.contains(itemId))
     }
 
+    func testManualRetrySendsTheSameEncryptedBytes() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let keys = testKeys()
+        let item = makeItem(state: .terminalFailure)
+        item.pendingChannelId = keys.channelId
+        item.pendingCiphertext = "already-sent"
+        let moved = makeItem(state: .terminalFailure)
+        moved.pendingChannelId = "previous channel"
+        moved.pendingCiphertext = "other channel"
+        context.insert(item)
+        context.insert(moved)
+        try context.save()
+        let appState = FakeAppState(derivedKeys: keys)
+        let engine = makeEngine(appState: appState)
+        engine.modelContext = context
+
+        engine.syncItemManually(itemId: item.id)
+        XCTAssertEqual(item.pendingCiphertext, "already-sent")
+        engine.cancelSync(itemId: item.id)
+        XCTAssertEqual(item.pendingCiphertext, "already-sent")
+
+        appState.derivedKeys = nil
+        engine.syncItemManually(itemId: moved.id)
+        XCTAssertEqual(moved.pendingCiphertext, "other channel", "Unknown channel: keep the bytes")
+        engine.cancelSync(itemId: moved.id)
+        appState.derivedKeys = keys
+        engine.syncItemManually(itemId: moved.id)
+        XCTAssertNil(moved.pendingCiphertext, "A different channel needs new encryption")
+        XCTAssertNil(moved.pendingChannelId)
+    }
+
+    func testUploadsWaitUntilThisMacIsRegistered() async throws {
+        let container = try makeContainer()
+        let item = makeItem(state: .pending)
+        container.mainContext.insert(item)
+        try container.mainContext.save()
+        let appState = FakeAppState(derivedKeys: testKeys())
+        appState.isDeviceRegistered = false
+        let repository = DeletingOutboundRepository()
+        let engine = makeEngine(repository: repository, appState: appState)
+        engine.modelContext = container.mainContext
+
+        engine.startRemoteSync()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(repository.insertCount, 0)
+        XCTAssertEqual(item.outboundState, .pending)
+
+        appState.isDeviceRegistered = true
+        engine.deviceRegistrationChanged()
+        await waitUntil { item.outboundState == .synced }
+        XCTAssertEqual(repository.insertCount, 1)
+        engine.stop()
+    }
+
+    func testRetryAndReconnectKeepTheSharedListButDisconnectClearsIt() {
+        let store = FakeSharedStore()
+        let engine = makeEngine(appState: FakeAppState(derivedKeys: testKeys()), sharedStore: store)
+        engine.startRemoteSync()
+        engine.prepareForRetry()
+        XCTAssertEqual(store.resetCount, 0)
+        engine.stop()
+        XCTAssertEqual(store.resetCount, 1)
+    }
+
+    func testMissingCloudImageIsRetriedThenOfferedForAcknowledgement() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-image-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = InboundItemJournal(fileURL: directory.appendingPathComponent("journal.json"))
+        let keys = testKeys()
+        let id = UUID()
+        let record = ClipboardItemRecord(
+            id: id, channelId: keys.channelId, deviceId: UUID(), kind: "image",
+            ciphertext: nil, imagePath: "\(id.uuidString).enc", mimeType: "image/png", createdAt: fixedNow
+        )
+        try journal.enqueue([record])
+        let repository = DeletingOutboundRepository()
+        let engine = makeEngine(repository: repository, inboundJournal: journal)
+
+        func attempt(_ error: Error) async throws -> InboundItemJournal.FailureKind? {
+            repository.downloadError = error
+            try journal.retryNow(id: id)
+            do {
+                try await engine.persistIncomingItem(record, derivedKeys: keys)
+                XCTFail("The download should have failed")
+            } catch {
+                engine.recordInboundFailure(item: record, error: error)
+            }
+            return journal.entry(id: id)?.failureKind
+        }
+        let missing = StorageError(statusCode: "404", message: "Object not found", error: "not_found")
+        for error in [missing, missing, URLError(.timedOut), missing, missing] as [Error] {
+            let kind = try await attempt(error)
+            XCTAssertEqual(kind, .retryable)
+        }
+        let kind = try await attempt(missing)
+        XCTAssertEqual(kind, .corrupt, "Three in a row")
+    }
+
+    func testInboundRetryFinishesInsteadOfCancellingItself() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inbound-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = InboundItemJournal(fileURL: directory.appendingPathComponent("journal.json"))
+        let keys = testKeys()
+        let encrypted = try Encryption.encrypt(Data("hello".utf8), using: keys.encryptionKey)
+        let record = ClipboardItemRecord(
+            id: UUID(), channelId: keys.channelId, deviceId: UUID(), kind: "text",
+            ciphertext: encrypted.base64EncodedString(), createdAt: fixedNow
+        )
+        let engine = makeEngine(appState: FakeAppState(derivedKeys: keys), inboundJournal: journal)
+        var wasCancelled: [Bool] = []
+        engine.onLocalItemCopied = { item, _ in
+            wasCancelled.append(Task.isCancelled)
+            return wasCancelled.count < 3 ? nil : item.id
+        }
+        try journal.enqueue([record])
+        try journal.markFailed(
+            id: record.id, error: URLError(.timedOut), kind: .retryable, now: fixedNow.addingTimeInterval(-10)
+        )
+        // The first failure sets a retry time in the future, so make it due each time.
+        for _ in 0..<3 {
+            try journal.retryNow(id: record.id)
+            engine.scheduleInboundRetry(channelId: keys.channelId, derivedKeys: keys)
+            let before = wasCancelled.count
+            await waitUntil { wasCancelled.count > before }
+        }
+        await waitUntil { journal.entry(id: record.id) == nil }
+        XCTAssertFalse(wasCancelled.contains(true))
+    }
+
     private func makeContainer() throws -> ModelContainer {
         let schema = ClipSyncSchema.current
         return try ModelContainer(
@@ -563,7 +696,8 @@ final class OutboundQueueTests: XCTestCase {
         catchUpManager: (any CatchUpManaging)? = nil,
         appState: (any AppStateProviding)? = nil,
         cursorStore: (any SyncCursorStoring)? = nil,
-        inboundJournal: (any InboundItemJournaling)? = nil
+        inboundJournal: (any InboundItemJournaling)? = nil,
+        sharedStore: (any SharedItemsStoring)? = nil
     ) -> SyncEngine {
         makeEngine(
             repository: FlakyOutboundRepository(),
@@ -572,7 +706,8 @@ final class OutboundQueueTests: XCTestCase {
             catchUpManager: catchUpManager,
             appState: appState,
             cursorStore: cursorStore,
-            inboundJournal: inboundJournal
+            inboundJournal: inboundJournal,
+            sharedStore: sharedStore
         )
     }
 
@@ -586,7 +721,8 @@ final class OutboundQueueTests: XCTestCase {
         catchUpManager: (any CatchUpManaging)? = nil,
         appState: (any AppStateProviding)? = nil,
         cursorStore: (any SyncCursorStoring)? = nil,
-        inboundJournal: (any InboundItemJournaling)? = nil
+        inboundJournal: (any InboundItemJournaling)? = nil,
+        sharedStore: (any SharedItemsStoring)? = nil
     ) -> SyncEngine where Repository: OutboundClipboardRepositoryProtocol & ClipboardRepositoryProtocol {
         let clockNow = fixedNow
         let resolvedRealtimeManager = realtimeManager ?? FakeRealtimeManager()
@@ -594,7 +730,7 @@ final class OutboundQueueTests: XCTestCase {
         let resolvedAppState = appState ?? FakeAppState()
         return SyncEngine(
             dependencies: SyncEngineDependencies(
-                sharedStore: FakeSharedStore(),
+                sharedStore: sharedStore ?? FakeSharedStore(),
                 deviceDirectory: FakeDeviceDirectory(),
                 clipboardMonitor: FakeClipboardMonitor(),
                 realtimeManager: resolvedRealtimeManager,
@@ -607,7 +743,7 @@ final class OutboundQueueTests: XCTestCase {
                 preferences: FakePreferences(),
                 cursorStore: cursorStore ?? FakeCursorStore(),
                 notificationCenter: NotificationCenter(),
-                clock: SyncClock(now: { clockNow }, sleep: { _ in })
+                clock: SyncClock(now: { clockNow }, sleep: { _ in await Task.yield() })
             )
         )
     }
@@ -898,11 +1034,12 @@ private final class TerminalFailureRepository: OutboundClipboardRepositoryProtoc
 
 @MainActor
 private final class FakeSharedStore: SharedItemsStoring {
+    private(set) var resetCount = 0
     var deviceFilter: UUID?
     private var items: [UUID: SharedClipboardItem] = [:]
 
     func configure(keys: DerivedKeys) {}
-    func resetConnection() {}
+    func resetConnection() { resetCount += 1 }
     func loadInitial(deviceFilter: UUID?) async { self.deviceFilter = deviceFilter }
     func applyRealtime(_ record: ClipboardItemRecord) {}
     func item(id: UUID) -> SharedClipboardItem? { items[id] }
@@ -936,7 +1073,7 @@ private final class FakeRealtimeManager: RealtimeManaging {
     var onReconnected: (() -> Void)?
     var onConnectionStateChanged: ((RealtimeConnectionState) -> Void)?
     func subscribe(channelId: String) async throws {}
-    func unsubscribe() async {}
+    func unsubscribe() {}
 
     func simulateReconnect() {
         onReconnected?()
@@ -1007,6 +1144,7 @@ private final class FakeIdentityStore: DeviceIdentityProviding {
 @MainActor
 private final class FakeAppState: AppStateProviding {
     var derivedKeys: DerivedKeys?
+    var isDeviceRegistered = true
 
     init(derivedKeys: DerivedKeys? = nil) {
         self.derivedKeys = derivedKeys
@@ -1045,5 +1183,9 @@ private final class DeletingOutboundRepository: OutboundClipboardRepositoryProto
         beforeId: UUID?, deviceId: UUID?
     ) async throws -> [ClipboardItemRecord] { [] }
 
-    func downloadImage(path: String) async throws -> Data { Data() }
+    var downloadError: Error?
+    func downloadImage(path: String) async throws -> Data {
+        if let downloadError { throw downloadError }
+        return Data()
+    }
 }

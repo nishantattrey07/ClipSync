@@ -11,6 +11,8 @@ public final class AppState: ObservableObject {
     }
 
     @Published public var state: State = .unconfigured
+    /// Whether this Mac is registered on the current channel. Uploads are rejected until it is.
+    @Published public private(set) var isDeviceRegistered = false
     private var configurationTask: Task<Void, Never>?
     @Published public var derivedKeys: DerivedKeys?
     @Published public var channelSecretWarning: String?
@@ -48,105 +50,113 @@ public final class AppState: ObservableObject {
             self.state = .connecting
             
             configurationTask?.cancel()
-            configurationTask = Task {
-                do {
-                    try SupabaseManager.shared.initialize()
-                    guard !Task.isCancelled else { return }
-                    
-                    // Validate connection before marking as connected
-                    let validation = try await SupabaseManager.shared.validate()
-                    guard !Task.isCancelled else { return }
-                    let keys = try KeyDerivation.deriveKeys(from: secret)
-                    DeviceDirectoryStore.shared.configure(keys: keys)
-                    self.derivedKeys = keys
-
-                    // Saved credentials remain configured while the network is
-                    // unavailable. Realtime owns reconnect/backoff; an offline Mac
-                    // must not be sent through configuration recovery.
-                    guard validation.projectReachable else {
-                        self.state = .configured
-                        AppLogger.shared.warning(
-                            "Supabase is currently unreachable; retaining saved configuration for reconnect",
-                            category: .network
-                        )
-                        return
-                    }
-                    guard validation.isFullyValid else {
-                        throw NSError(
-                            domain: "ValidationFailed",
-                            code: 1,
-                            userInfo: [
-                                NSLocalizedDescriptionKey: "Supabase validation failed: \(validation.failureDescription)."
-                            ]
-                        )
-                    }
-                    
-                    try await DeviceDirectoryStore.shared.registerCurrentDevice(
-                        ownerName: Preferences.shared.deviceName
-                    )
-                    try await DeviceDirectoryStore.shared.refresh()
-
-                    self.state = .configured
-                    AppLogger.shared.info("Successfully configured and connected.", category: .general)
-                } catch {
-                    AppLogger.shared.error("Error during initialization", category: .general, error: error)
-                    self.state = .error("Failed to connect: \(error.localizedDescription)")
-                }
-            }
+            configurationTask = Task { await connect(secret: secret) }
         } else {
             AppLogger.shared.info("Keychain credentials missing.", category: .general)
             self.state = .unconfigured
         }
     }
 
+    /// Connects with saved credentials. A Mac that is offline stays configured: only a clear
+    /// answer from the server asks for the user's attention.
+    private func connect(secret: String) async {
+        do {
+            let connection = try SupabaseManager.shared.initialize()
+            let validation = await SupabaseManager.shared.validate(connection)
+            guard !Task.isCancelled else { return }
+
+            let keys = try KeyDerivation.deriveKeys(from: secret)
+            if derivedKeys?.channelId != keys.channelId { isDeviceRegistered = false }
+            DeviceDirectoryStore.shared.configure(keys: keys)
+            derivedKeys = keys
+
+            if let failure = validation.definiteFailure {
+                state = .error("Failed to connect: Supabase validation failed: \(failure).")
+                return
+            }
+            state = .configured
+            if !validation.isFullyValid {
+                AppLogger.shared.warning(
+                    "Supabase could not be fully checked; keeping the saved configuration and retrying",
+                    category: .network
+                )
+            }
+        } catch {
+            AppLogger.shared.error("Error during initialization", category: .general, error: error)
+            state = .error("Failed to connect: \(error.localizedDescription)")
+            return
+        }
+        await registerUntilSuccessful()
+    }
+
+    private func registerUntilSuccessful() async {
+        var attempt = 0
+        while !Task.isCancelled {
+            do {
+                try await DeviceDirectoryStore.shared.registerCurrentDevice(
+                    ownerName: Preferences.shared.deviceName
+                )
+                guard !Task.isCancelled else { return }
+                isDeviceRegistered = true
+                AppLogger.shared.info("Successfully configured and connected.", category: .general)
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                AppLogger.shared.error("Device registration failed", category: .network, error: error)
+                if SupabaseFailure.isDefinite(error) {
+                    state = .error("Failed to connect: \(error.localizedDescription)")
+                    return
+                }
+                attempt += 1
+                try? await Task.sleep(for: .seconds(min(60, OutboundRetryPolicy.delay(forAttempt: attempt))))
+            }
+        }
+    }
+
+    /// Checks new connection details and saves them only once everything has succeeded.
+    ///
+    /// `state` does not change until then, because the setup form is shown only while ClipSync is
+    /// unconfigured and must keep what the user typed.
     public func configure(url: String, key: String, secret: String, deviceName: String) async throws {
-        self.state = .connecting
         _ = try DeviceIdentityStore.shared.requireIdentity()
-        let cleanName = try DeviceNamePolicy.validate(deviceName)
         let assessment = ChannelSecretPolicy.assess(secret)
         guard assessment.isAccepted else {
-            self.state = .error(assessment.message)
             throw ChannelSecretPolicyError.rejected(assessment.message)
         }
-        
-        // 1. Save to Keychain in a single read/write cycle
+
+        let connection = try SupabaseConnection(urlString: url, key: key)
+        let validation = await SupabaseManager.shared.validate(connection)
+        guard validation.isFullyValid else {
+            throw NSError(
+                domain: "ValidationFailed",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Supabase validation failed: \(validation.failureDescription)."
+                ]
+            )
+        }
+        let keys = try KeyDerivation.deriveKeys(from: secret)
+        let registration = try await DeviceDirectoryStore.register(
+            ownerName: deviceName,
+            keys: keys,
+            repository: ClipboardRepository(client: connection.client)
+        )
+
         try KeychainHelper.shared.batchUpdate { credentials in
             credentials.supabaseURL = url
             credentials.publishableKey = key
             credentials.clipboardSecret = secret
         }
-        
-        do {
-            // 2. Initialize Supabase
-            try SupabaseManager.shared.initialize()
-            
-            // 3. Validate
-            let validation = try await SupabaseManager.shared.validate()
-            guard validation.isFullyValid else {
-                throw NSError(
-                    domain: "ValidationFailed",
-                    code: 1,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Supabase validation failed: \(validation.failureDescription)."
-                    ]
-                )
-            }
-            
-            // 4. Derive keys
-            let keys = try KeyDerivation.deriveKeys(from: secret)
-            DeviceDirectoryStore.shared.configure(keys: keys)
-            try await DeviceDirectoryStore.shared.registerCurrentDevice(ownerName: cleanName)
-            try await DeviceDirectoryStore.shared.refresh()
-            self.derivedKeys = keys
-            
-            self.state = .configured
-            self.channelSecretWarning = nil
-            Preferences.shared.isConfigured = true
-            
-        } catch {
-            self.state = .error(error.localizedDescription)
-            throw error
-        }
+
+        configurationTask?.cancel()
+        SupabaseManager.shared.activate(connection)
+        DeviceDirectoryStore.shared.configure(keys: keys)
+        DeviceDirectoryStore.shared.adopt(registration)
+        Preferences.shared.isConfigured = true
+        channelSecretWarning = nil
+        derivedKeys = keys
+        isDeviceRegistered = true
+        state = .configured
     }
 
     public func reset() throws {
@@ -161,7 +171,9 @@ public final class AppState: ObservableObject {
         
         Preferences.shared.isConfigured = false
         DeviceDirectoryStore.shared.resetConnection()
+        SupabaseManager.shared.deactivate()
         self.derivedKeys = nil
+        self.isDeviceRegistered = false
         self.channelSecretWarning = nil
         self.state = .unconfigured
     }

@@ -42,14 +42,25 @@ struct CloudSharedTabView: View {
                 .padding(.bottom, 8)
             }
             
+            if store.errorMessage != nil, !store.items.isEmpty {
+                Label("Couldn’t refresh. Showing items loaded earlier.", systemImage: "exclamationmark.icloud")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+            }
+
             cloudContent
         }
+        .onAppear { selectedDeviceFilter = store.deviceFilter }
         .task {
             if store.items.isEmpty {
                 await store.loadInitial(deviceFilter: selectedDeviceFilter)
             }
         }
-        .onChange(of: selectedDeviceFilter) { _, _ in
+        .onChange(of: selectedDeviceFilter) { _, filter in
+            guard filter != store.deviceFilter else { return }
             loadItems(refresh: true)
         }
     }

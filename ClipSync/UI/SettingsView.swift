@@ -410,8 +410,7 @@ public struct ConnectionSettingsView: View {
     }
 
     private func retryConnection() {
-        syncEngine.stop()
-        syncEngine.syncStatus = .idle
+        syncEngine.prepareForRetry()
         appState.checkConfiguration()
     }
 

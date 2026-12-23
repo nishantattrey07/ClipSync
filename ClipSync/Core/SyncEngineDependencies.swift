@@ -16,7 +16,7 @@ protocol RealtimeManaging: AnyObject {
     var onReconnected: (() -> Void)? { get set }
     var onConnectionStateChanged: ((RealtimeConnectionState) -> Void)? { get set }
     func subscribe(channelId: String) async throws
-    func unsubscribe() async
+    func unsubscribe()
 }
 
 extension RealtimeManager: RealtimeManaging {}
@@ -80,6 +80,8 @@ extension DeviceIdentityStore: DeviceIdentityProviding {}
 @MainActor
 protocol AppStateProviding: AnyObject {
     var derivedKeys: DerivedKeys? { get }
+    /// Uploads wait for this, because the server rejects items from an unregistered device.
+    var isDeviceRegistered: Bool { get }
 }
 
 extension AppState: AppStateProviding {}

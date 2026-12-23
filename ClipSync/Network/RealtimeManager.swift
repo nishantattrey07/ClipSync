@@ -1,6 +1,7 @@
-import Foundation
+import AppKit
 import Combine
-import Supabase
+import Foundation
+import Network
 
 public enum RealtimeConnectionState: Equatable {
     case idle
@@ -13,20 +14,6 @@ public enum RealtimeConnectionState: Equatable {
 struct RealtimeReconnectPlan: Equatable {
     let attempt: Int
     let delay: TimeInterval
-}
-
-struct RealtimeChannelOpenGate {
-    private(set) var isOpening = false
-
-    mutating func begin() -> Bool {
-        guard !isOpening else { return false }
-        isOpening = true
-        return true
-    }
-
-    mutating func end() {
-        isOpening = false
-    }
 }
 
 struct RealtimeLifecycleMachine {
@@ -45,6 +32,11 @@ struct RealtimeLifecycleMachine {
         reconnectAttempt = 0
         state = .live
         return state
+    }
+
+    /// Continues an earlier backoff after a connection that dropped again almost at once.
+    mutating func resumeBackoff(after attempt: Int) {
+        reconnectAttempt = max(reconnectAttempt, attempt)
     }
 
     mutating func beginReconnect() -> RealtimeReconnectPlan? {
@@ -71,234 +63,168 @@ struct RealtimeLifecycleMachine {
     }
 }
 
+/// Keeps one live connection to the current channel and replaces it whenever it drops.
+///
+/// Sessions carry only the network connection. Ending one never touches local history,
+/// bookmarks, queued uploads, the inbound journal or the sync cursor.
 @MainActor
 public final class RealtimeManager: ObservableObject {
-    @Published public var isSubscribed = false
+    /// A connection that lasted this long counts as healthy and resets the backoff.
+    private static let stableConnectionSeconds: TimeInterval = 30
+
     @Published public private(set) var connectionState: RealtimeConnectionState = .idle
-    
-    private var channel: RealtimeChannelV2?
+
+    public var onItemReceived: ((ClipboardItemRecord) -> Void)?
+    public var onDeviceProfileChanged: ((ClipboardDeviceRecord) -> Void)?
+    /// The connection is live again and missed items must be fetched.
+    public var onReconnected: (() -> Void)?
+    public var onConnectionStateChanged: ((RealtimeConnectionState) -> Void)?
+
+    private let makeSession: (String) throws -> any RealtimeSessionProtocol
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+    private let uptime: () -> TimeInterval
+
+    private var session: (any RealtimeSessionProtocol)?
     private var channelId: String?
     private var lifecycle = RealtimeLifecycleMachine()
     private var reconnectTask: Task<Void, Never>?
-    private var clientStatusSubscription: RealtimeSubscription?
-    private var statusSubscription: RealtimeSubscription?
-    private var changeSubscriptions: [RealtimeSubscription] = []
-    private var subscriptionGeneration = 0
-    private var channelOpenGate = RealtimeChannelOpenGate()
-    
-    public var onItemReceived: ((ClipboardItemRecord) -> Void)?
-    public var onDeviceProfileChanged: ((ClipboardDeviceRecord) -> Void)?
-    public var onReconnected: (() -> Void)?
-    public var onConnectionStateChanged: ((RealtimeConnectionState) -> Void)?
-    
-    public init() {}
-    
-    public func subscribe(channelId: String) async throws {
-        self.channelId = channelId
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        
-        setConnectionState(lifecycle.start())
-        do {
-            try await openChannel(channelId: channelId, isReconnect: false)
-        } catch {
-            handleConnectionFailure(error)
-            throw error
+    /// Changes whenever a session is replaced or stopped, so late results can be ignored.
+    private var generation = 0
+    private var connectedAt: TimeInterval = 0
+    private var attemptBeforeConnecting = 0
+    private var systemObserver: RealtimeSystemObserver?
+
+    public convenience init() {
+        self.init(
+            makeSession: { channelId in
+                guard let connection = SupabaseManager.shared.connection else {
+                    throw SupabaseError.notInitialized
+                }
+                return SupabaseRealtimeSession(connection: connection, channelId: channelId)
+            }
+        )
+        guard !RuntimeEnvironment.isRunningTests else { return }
+        systemObserver = RealtimeSystemObserver { [weak self] reason in
+            self?.reconnectNow(reason: reason)
         }
     }
-    
-    private func openChannel(channelId: String, isReconnect: Bool) async throws {
-        guard channelOpenGate.begin() else { return }
-        defer { channelOpenGate.end() }
 
-        guard let client = SupabaseManager.shared.client else {
-            throw SupabaseError.notInitialized
+    init(
+        makeSession: @escaping (String) throws -> any RealtimeSessionProtocol,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
+            try await Task.sleep(for: .seconds($0))
+        },
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.makeSession = makeSession
+        self.sleep = sleep
+        self.uptime = uptime
+    }
+
+    /// Opens the first connection. If this throws, reconnecting continues in the background and
+    /// `onReconnected` reports success.
+    public func subscribe(channelId: String) async throws {
+        self.channelId = channelId
+        cancelReconnect()
+        endSession()
+        setConnectionState(lifecycle.start())
+        try await openSession(channelId: channelId, isReconnect: false)
+    }
+
+    /// Everything the caller depends on changes before this returns; the socket closes later.
+    public func unsubscribe() {
+        cancelReconnect()
+        endSession()
+        channelId = nil
+        setConnectionState(lifecycle.stop())
+    }
+
+    /// Replaces the connection at once, for example after sleep, when the old socket is dead even
+    /// if it still looks open.
+    func reconnectNow(reason: String) {
+        guard lifecycle.wantsConnection, let channelId else { return }
+        AppLogger.shared.info("Reconnecting Realtime: \(reason)", category: .network)
+        cancelReconnect()
+        // Ending the session first makes any attempt still opening count as replaced.
+        endSession()
+        setConnectionState(lifecycle.start())
+        reconnectTask = Task { [weak self] in
+            try? await self?.openSession(channelId: channelId, isReconnect: true)
+        }
+    }
+
+    private func openSession(channelId: String, isReconnect: Bool) async throws {
+        try Task.checkCancellation()
+        endSession()
+        let current = generation
+        do {
+            let session = try makeSession(channelId)
+            self.session = session
+            session.onItem = { [weak self] in self?.onItemReceived?($0) }
+            session.onDevice = { [weak self] in self?.onDeviceProfileChanged?($0) }
+            session.onUnreadableEvent = { [weak self] in
+                AppLogger.shared.warning("Unreadable Realtime event; running catch-up", category: .network)
+                self?.onReconnected?()
+            }
+            session.onEnded = { [weak self] in self?.sessionEnded(generation: current) }
+
+            try await session.open()
+            guard current == generation else { throw CancellationError() }
+        } catch {
+            // Stopped or replaced while opening: whoever did that is in charge now.
+            guard current == generation else { throw CancellationError() }
+            endSession()
+            AppLogger.shared.error("Realtime connection failed", category: .network, error: error)
+            connectionFailed(error)
+            throw error
         }
 
-        subscriptionGeneration += 1
-        let generation = subscriptionGeneration
-        
-        // Unsubscribe from any existing channel
-        statusSubscription?.cancel()
-        statusSubscription = nil
-        clientStatusSubscription?.cancel()
-        clientStatusSubscription = client.realtimeV2.onStatusChange { [weak self] status in
-            Task { @MainActor [weak self] in
-                self?.handleClientStatusChange(status, generation: generation)
-            }
-        }
-        changeSubscriptions.forEach { $0.cancel() }
-        changeSubscriptions.removeAll()
-        if let channel {
-            await channel.unsubscribe()
-        }
-        self.channel = nil
-        self.isSubscribed = false
-        
-        let newChannel = client.realtimeV2.channel("clipsync:channel_id=eq.\(channelId)")
-        statusSubscription = newChannel.onStatusChange { [weak self] status in
-            Task { @MainActor [weak self] in
-                self?.handleStatusChange(status, generation: generation)
-            }
-        }
-        
-        let itemSubscription = newChannel.onPostgresChange(
-            InsertAction.self,
-            schema: "public",
-            table: "clipboard_items",
-            filter: "channel_id=eq.\(channelId)"
-        ) { [weak self] action in
-            guard let item = try? action.decodeRecord(
-                as: ClipboardItemRecord.self,
-                decoder: JSONDecoder()
-            ) else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                self?.onItemReceived?(item)
-            }
-        }
-        changeSubscriptions.append(itemSubscription)
-
-        let deviceInsertSubscription = newChannel.onPostgresChange(
-            InsertAction.self,
-            schema: "public",
-            table: "clipboard_devices",
-            filter: "channel_id=eq.\(channelId)"
-        ) { [weak self] action in
-            guard let device = try? action.decodeRecord(
-                as: ClipboardDeviceRecord.self,
-                decoder: JSONDecoder()
-            ) else { return }
-            Task { @MainActor [weak self] in
-                self?.onDeviceProfileChanged?(device)
-            }
-        }
-        changeSubscriptions.append(deviceInsertSubscription)
-
-        let deviceUpdateSubscription = newChannel.onPostgresChange(
-            UpdateAction.self,
-            schema: "public",
-            table: "clipboard_devices",
-            filter: "channel_id=eq.\(channelId)"
-        ) { [weak self] action in
-            guard let device = try? action.decodeRecord(
-                as: ClipboardDeviceRecord.self,
-                decoder: JSONDecoder()
-            ) else { return }
-            Task { @MainActor [weak self] in
-                self?.onDeviceProfileChanged?(device)
-            }
-        }
-        changeSubscriptions.append(deviceUpdateSubscription)
-        
-        try await newChannel.subscribeWithError()
-        self.channel = newChannel
-        self.isSubscribed = true
+        attemptBeforeConnecting = lifecycle.reconnectAttempt
+        connectedAt = uptime()
         setConnectionState(lifecycle.connected())
-        
         if isReconnect {
             AppLogger.shared.info("Realtime reconnected", category: .network)
             onReconnected?()
         }
     }
-    
-    public func unsubscribe() async {
-        subscriptionGeneration += 1
+
+    private func sessionEnded(generation: Int) {
+        guard generation == self.generation else { return }
+        endSession()
+        if uptime() - connectedAt < Self.stableConnectionSeconds {
+            lifecycle.resumeBackoff(after: attemptBeforeConnecting)
+        }
+        scheduleReconnect()
+    }
+
+    private func endSession() {
+        generation += 1
+        session?.close()
+        session = nil
+    }
+
+    private func cancelReconnect() {
         reconnectTask?.cancel()
         reconnectTask = nil
-        clientStatusSubscription?.cancel()
-        clientStatusSubscription = nil
-        statusSubscription?.cancel()
-        statusSubscription = nil
-        changeSubscriptions.forEach { $0.cancel() }
-        changeSubscriptions.removeAll()
-        if let channel = self.channel {
-            await channel.unsubscribe()
-        }
-        self.channel = nil
-        self.isSubscribed = false
-        self.channelId = nil
-        setConnectionState(lifecycle.stop())
-    }
-    
-    private func handleStatusChange(_ status: RealtimeChannelStatus, generation: Int) {
-        guard generation == subscriptionGeneration else { return }
-        let wasSubscribed = isSubscribed
-        isSubscribed = status == .subscribed
-
-        if status == .subscribed {
-            reconnectTask?.cancel()
-            reconnectTask = nil
-            setConnectionState(lifecycle.connected())
-        } else if status == .unsubscribed, lifecycle.wantsConnection, wasSubscribed {
-            scheduleReconnect()
-        }
     }
 
-    private func handleClientStatusChange(_ status: RealtimeClientStatus, generation: Int) {
-        guard generation == subscriptionGeneration, lifecycle.wantsConnection else { return }
-        switch status {
-        case .connected:
-            break
-        case .connecting:
-            if isSubscribed {
-                isSubscribed = false
-                scheduleReconnect()
-            } else if connectionState == .idle {
-                setConnectionState(.connecting)
-            }
-        case .disconnected:
-            isSubscribed = false
-            switch connectionState {
-            case .live, .reconnecting:
-                scheduleReconnect()
-            case .idle, .connecting, .actionRequired:
-                break
-            }
-        }
-    }
-    
     private func scheduleReconnect() {
-        guard !channelOpenGate.isOpening,
-              reconnectTask == nil, let channelId,
-              let plan = lifecycle.beginReconnect() else { return }
-
+        guard let channelId, let plan = lifecycle.beginReconnect() else { return }
+        cancelReconnect()
         setConnectionState(lifecycle.state)
         AppLogger.shared.warning(
-            "Realtime disconnected, reconnecting in \(Int(plan.delay))s",
+            "Realtime disconnected, reconnecting in \(Int(plan.delay))s (attempt \(plan.attempt))",
             category: .network
         )
-        
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(plan.delay))
+        reconnectTask = Task { [weak self, sleep] in
+            try? await sleep(plan.delay)
             guard !Task.isCancelled else { return }
-            
-            await MainActor.run {
-                self?.reconnectTask = nil
-            }
-            
-            do {
-                try await self?.openChannel(channelId: channelId, isReconnect: true)
-            } catch {
-                await MainActor.run {
-                    AppLogger.shared.error("Realtime reconnect failed", category: .network, error: error)
-                    self?.handleConnectionFailure(error)
-                }
-            }
+            try? await self?.openSession(channelId: channelId, isReconnect: true)
         }
     }
 
-    private func handleConnectionFailure(_ error: Error) {
+    private func connectionFailed(_ error: Error) {
         if RealtimeConnectionPolicy.isActionRequired(error) {
-            reconnectTask?.cancel()
-            reconnectTask = nil
-            clientStatusSubscription?.cancel()
-            clientStatusSubscription = nil
-            statusSubscription?.cancel()
-            statusSubscription = nil
-            changeSubscriptions.forEach { $0.cancel() }
-            changeSubscriptions.removeAll()
             setConnectionState(lifecycle.requireAction(error.localizedDescription))
         } else {
             scheduleReconnect()
@@ -309,6 +235,38 @@ public final class RealtimeManager: ObservableObject {
         guard connectionState != state else { return }
         connectionState = state
         onConnectionStateChanged?(state)
+    }
+}
+
+/// Reports the moments when an existing connection is probably dead: waking, and network changes.
+@MainActor
+private final class RealtimeSystemObserver {
+    private let monitor = NWPathMonitor()
+    private var wakeObserver: NSObjectProtocol?
+    private var wasOnline: Bool?
+
+    init(onReconnectNeeded: @escaping @MainActor (String) -> Void) {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { onReconnectNeeded("the Mac woke up") }
+        }
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isOnline = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if isOnline, wasOnline == false { onReconnectNeeded("the network is back") }
+                wasOnline = isOnline
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.nishantattrey.ClipSync.network"))
+    }
+
+    deinit {
+        monitor.cancel()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
     }
 }
 

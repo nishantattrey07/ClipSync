@@ -46,26 +46,49 @@ public final class DeviceDirectoryStore: ObservableObject {
     }
 
     public func registerCurrentDevice(ownerName: String) async throws {
-        guard let keys, let channelId else { throw DeviceDirectoryError.notConfigured }
+        guard let keys else { throw DeviceDirectoryError.notConfigured }
+        let registration = try await Self.register(ownerName: ownerName, keys: keys, repository: repository)
+        // The connection may have been removed or replaced while waiting.
+        guard channelId == keys.channelId else { throw CancellationError() }
+        adopt(registration)
+    }
+
+    struct Registration {
+        let record: ClipboardDeviceRecord
+        let profile: DeviceProfile
+        let ownerName: String
+    }
+
+    /// Registers this Mac on a channel without changing any local state.
+    static func register(
+        ownerName: String,
+        keys: DerivedKeys,
+        repository: ClipboardRepository
+    ) async throws -> Registration {
         let cleanName = try DeviceNamePolicy.validate(ownerName)
         let profile = DeviceProfile.current(ownerName: cleanName)
         let ciphertext = try profile.encrypted(using: keys)
         let identity = try DeviceIdentityStore.shared.requireIdentity()
 
         let record = try await repository.registerDevice(
-            channelId: channelId,
+            channelId: keys.channelId,
             deviceId: identity.deviceId,
             encryptedProfile: ciphertext,
             profileVersion: DeviceProfile.currentVersion,
             deviceSecret: identity.secret
         )
-        merge(record, profile: profile)
-        Preferences.shared.deviceName = cleanName
+        return Registration(record: record, profile: profile, ownerName: cleanName)
+    }
+
+    func adopt(_ registration: Registration) {
+        merge(registration.record, profile: registration.profile)
+        Preferences.shared.deviceName = registration.ownerName
     }
 
     public func refresh() async throws {
         guard let keys, let channelId else { throw DeviceDirectoryError.notConfigured }
         let records = try await repository.fetchDevices(channelId: channelId)
+        guard self.channelId == channelId else { throw CancellationError() }
         var updatedDevices: [UUID: KnownDevice] = [:]
         for record in records {
             let profile: DeviceProfile?

@@ -49,7 +49,12 @@ public final class ClipboardMonitor: ObservableObject {
         guard currentCount != lastChangeCount else { return }
         AppLogger.shared.debug("Change detected! Old: \(lastChangeCount), New: \(currentCount)", category: .clipboard)
         lastChangeCount = currentCount
-        
+
+        guard !ContentProcessor.isConcealed(pasteboard.types ?? []) else {
+            AppLogger.shared.debug("Skipped content its app marked as private", category: .clipboard)
+            return
+        }
+
         let snapshot = ContentProcessor.captureClipboard(pasteboard)
         processingTask?.cancel()
         processingTask = Task { [weak self] in

@@ -143,6 +143,7 @@ enum ClipboardDateFormatting {
 public struct PopoverContentView: View {
     @ObservedObject var syncEngine: SyncEngine
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var sharedStore = SharedItemsStore.shared
     @Environment(\.modelContext) private var modelContext
     @State private var selectedTab: PopoverTab = .local
     @State private var searchText: String = ""
@@ -281,8 +282,31 @@ public struct PopoverContentView: View {
             .textCase(nil)
     }
     
+    /// Items already loaded stay visible while reconnecting or after an error.
+    private var showsSharedList: Bool {
+        switch appState.state {
+        case .configured: true
+        case .unconfigured: false
+        case .connecting, .error: !sharedStore.items.isEmpty
+        }
+    }
+
     @ViewBuilder
     private var sharedTabContent: some View {
+        if showsSharedList {
+            sharedList
+        } else {
+            sharedPlaceholder
+        }
+    }
+
+    private func retryConnection() {
+        syncEngine.prepareForRetry()
+        appState.checkConfiguration()
+    }
+
+    @ViewBuilder
+    private var sharedPlaceholder: some View {
         switch appState.state {
         case .unconfigured:
             VStack(spacing: 16) {
@@ -327,11 +351,7 @@ public struct PopoverContentView: View {
                     .padding(.horizontal)
                     .lineLimit(3)
                 HStack(spacing: 12) {
-                    Button("Retry") {
-                        AppDependencies.shared.syncEngine.stop()
-                        AppDependencies.shared.syncEngine.syncStatus = .idle
-                        appState.checkConfiguration()
-                    }
+                    Button("Retry", action: retryConnection)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     Button("Settings") {
@@ -342,48 +362,48 @@ public struct PopoverContentView: View {
                 }
             }
         case .configured:
-            let presentation = ConnectionPresentation.resolve(
-                configuration: appState.state,
-                realtime: syncEngine.realtimeState,
-                sync: syncEngine.syncStatus
-            )
-            VStack(spacing: 6) {
-                if !presentation.isLive {
-                    HStack(spacing: 8) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .foregroundColor(.orange)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(presentation.title)
-                                .font(.caption)
-                                .fontWeight(.medium)
-                            Text(presentation.detail)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer()
-                        if presentation.showsRetry {
-                            Button("Retry") {
-                                syncEngine.stop()
-                                syncEngine.syncStatus = .idle
-                                appState.checkConfiguration()
-                            }
-                            .controlSize(.mini)
-                        }
+            EmptyView()
+        }
+    }
+
+    private var sharedList: some View {
+        let presentation = ConnectionPresentation.resolve(
+            configuration: appState.state,
+            realtime: syncEngine.realtimeState,
+            sync: syncEngine.syncStatus
+        )
+        return VStack(spacing: 6) {
+            if !presentation.isLive {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .foregroundColor(.orange)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(presentation.title)
+                            .font(.caption)
+                            .fontWeight(.medium)
+                        Text(presentation.detail)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
                     }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.1))
-                    .cornerRadius(6)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("\(presentation.title). \(presentation.detail)")
+                    Spacer()
+                    if presentation.showsRetry {
+                        Button("Retry", action: retryConnection)
+                        .controlSize(.mini)
+                    }
                 }
-                CloudSharedTabView(
-                    syncEngine: syncEngine,
-                    searchText: $searchText,
-                    localAvailability: localAvailability
-                )
+                .padding(8)
+                .background(Color.orange.opacity(0.1))
+                .cornerRadius(6)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("\(presentation.title). \(presentation.detail)")
             }
+            CloudSharedTabView(
+                syncEngine: syncEngine,
+                searchText: $searchText,
+                localAvailability: localAvailability
+            )
         }
     }
 }

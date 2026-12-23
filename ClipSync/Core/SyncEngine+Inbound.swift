@@ -7,6 +7,7 @@ extension SyncEngine {
             try await runCatchUp(channelId: channelId, derivedKeys: derivedKeys)
             clearResolvedCatchUpError()
         } catch {
+            guard !Task.isCancelled else { throw error }
             let message = error.localizedDescription
             lastCatchUpError = message
             syncStatus = .error(message)
@@ -63,7 +64,8 @@ extension SyncEngine {
                     )
                     processedCount += 1
                 } catch {
-                    recordInboundFailure(item: item, error: error)
+                    // Stopping is not a failure of the item.
+                    if !Task.isCancelled { recordInboundFailure(item: item, error: error) }
                     throw error
                 }
             }
@@ -111,7 +113,7 @@ extension SyncEngine {
 
         var attemptedIds = Set<UUID>()
         publishJournalFailures(channelId: channelId)
-        while let entry = inboundJournal.retryCandidates(channelId: channelId, now: clock.now())
+        while !Task.isCancelled, let entry = inboundJournal.retryCandidates(channelId: channelId, now: clock.now())
             .first(where: { !attemptedIds.contains($0.record.id) }) {
             attemptedIds.insert(entry.record.id)
             do {
@@ -119,11 +121,12 @@ extension SyncEngine {
                 try inboundJournal.remove(id: entry.record.id)
                 sharedStore.clearInboundFailure(id: entry.record.id)
             } catch {
+                guard !Task.isCancelled else { return }
                 recordInboundFailure(item: entry.record, error: error)
                 syncStatus = .error(error.localizedDescription)
             }
         }
-        scheduleInboundRetry(channelId: channelId, derivedKeys: derivedKeys)
+        if !Task.isCancelled { scheduleInboundRetry(channelId: channelId, derivedKeys: derivedKeys) }
     }
 
     func persistIncomingItem(
@@ -190,7 +193,7 @@ extension SyncEngine {
     }
 
     func recordInboundFailure(item: ClipboardItemRecord, error: Error) {
-        let kind = (error as? InboundSyncError)?.failureKind ?? .retryable
+        let kind = inboundFailureKind(for: item.id, error: error)
         do {
             try inboundJournal.markFailed(id: item.id, error: error, kind: kind, now: clock.now())
             if let entry = inboundJournal.entry(id: item.id) {
@@ -207,6 +210,20 @@ extension SyncEngine {
             )
         }
     }
+
+    /// A missing image is retried a few times, then offered to the user to acknowledge so that it
+    /// cannot hold back newer items for ever.
+    private func inboundFailureKind(for id: UUID, error: Error) -> InboundItemJournal.FailureKind {
+        guard case .missingCloudImage? = error as? InboundSyncError else {
+            missingImageCounts[id] = nil
+            return (error as? InboundSyncError)?.failureKind ?? .retryable
+        }
+        let count = missingImageCounts[id, default: 0] + 1
+        missingImageCounts[id] = count
+        return count >= Self.missingImageAttemptLimit ? .corrupt : .retryable
+    }
+
+    private static var missingImageAttemptLimit: Int { 3 }
 
     func publishJournalFailures(channelId: String) {
         removeAcknowledgedEntriesCoveredByCursor(channelId: channelId)
@@ -276,15 +293,20 @@ extension SyncEngine {
             guard let self else { return }
             try? await self.clock.sleep(delay)
             guard !Task.isCancelled else { return }
-            await self.drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
-            do {
-                try await self.catchUpAndStoreMissedItems(
-                    channelId: channelId,
-                    derivedKeys: derivedKeys
-                )
-            } catch {
-                self.syncStatus = .error(error.localizedDescription)
-            }
+            // Scheduling the next retry cancels `inboundRetryTask`, so the work must not run in it.
+            self.inboundRetryTask = nil
+            self.startInboundRetryWork(channelId: channelId, derivedKeys: derivedKeys)
+        }
+    }
+
+    private func startInboundRetryWork(channelId: String, derivedKeys: DerivedKeys) {
+        let previous = inboundWorkTask
+        inboundWorkTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            await drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
+            // Failures are recorded and rescheduled where they happen.
+            try? await catchUpAndStoreMissedItems(channelId: channelId, derivedKeys: derivedKeys)
         }
     }
     

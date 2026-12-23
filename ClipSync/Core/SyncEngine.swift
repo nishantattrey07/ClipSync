@@ -51,6 +51,10 @@ public final class SyncEngine: ObservableObject {
     var currentOutboundItemId: UUID?
     var debounceTask: Task<Void, Never>?
     var inboundRetryTask: Task<Void, Never>?
+    var inboundWorkTask: Task<Void, Never>?
+    var catchUpTask: Task<Void, Never>?
+    /// Consecutive downloads that found no image, by item. Other failures reset the count.
+    var missingImageCounts: [UUID: Int] = [:]
     var isDrainingRealtimeJournal = false
     var lastCatchUpError: String?
     
@@ -93,9 +97,7 @@ public final class SyncEngine: ObservableObject {
         }
         
         realtimeManager.onReconnected = { [weak self] in
-            Task { @MainActor in
-                await self?.catchUpAfterReconnect()
-            }
+            self?.startCatchUp()
         }
 
         realtimeManager.onConnectionStateChanged = { [weak self] state in
@@ -124,19 +126,34 @@ public final class SyncEngine: ObservableObject {
         Task {
             do {
                 try await realtimeManager.subscribe(channelId: channelIdStr)
-                try await deviceDirectory.refresh()
-                await sharedStore.loadInitial(deviceFilter: nil)
-                await drainRealtimeJournal(channelId: channelIdStr, derivedKeys: derivedKeys)
-                try await catchUpAndStoreMissedItems(channelId: channelIdStr, derivedKeys: derivedKeys)
-                
             } catch {
-                syncStatus = .error(error.localizedDescription)
+                // Realtime keeps reconnecting and shows its own state. Fetching over HTTP can
+                // still work, for example when only WebSockets are blocked.
+                AppLogger.shared.warning("Realtime is not available yet", category: .network)
             }
+            startCatchUp()
         }
     }
-    
+
+    /// Uploads can start once this Mac is registered on the channel.
+    public func deviceRegistrationChanged() {
+        scheduleOutboundDrain()
+    }
+
+    /// Disconnects from the channel and clears the Shared list.
     public func stop() {
-        AppLogger.shared.info("stop called", category: .sync)
+        stopRemoteWork()
+        sharedStore.resetConnection()
+    }
+
+    /// Ends the connection before a retry. Everything already on screen stays there.
+    public func prepareForRetry() {
+        stopRemoteWork()
+        syncStatus = .idle
+    }
+
+    private func stopRemoteWork() {
+        AppLogger.shared.info("Remote sync stopped", category: .sync)
         isRunning = false
         realtimeState = .idle
         // We explicitly DO NOT stop clipboardMonitor here, because local monitoring should run permanently.
@@ -147,11 +164,11 @@ public final class SyncEngine: ObservableObject {
         outboundRetryTask = nil
         inboundRetryTask?.cancel()
         inboundRetryTask = nil
-        
-        Task {
-            await realtimeManager.unsubscribe()
-        }
-        sharedStore.resetConnection()
+        inboundWorkTask?.cancel()
+        inboundWorkTask = nil
+        catchUpTask?.cancel()
+        catchUpTask = nil
+        realtimeManager.unsubscribe()
     }
     
     func handleClipboardChange(_ content: ClipboardContent) {
@@ -169,19 +186,38 @@ public final class SyncEngine: ObservableObject {
         }
     }
     
-    func catchUpAfterReconnect() async {
-        guard let derivedKeys = appState.derivedKeys else { return }
+    /// Fetches everything missed while disconnected, trying again until it works.
+    func startCatchUp() {
+        guard isRunning, let keys = appState.derivedKeys else { return }
         scheduleOutboundDrain()
-        
-        do {
-            try await deviceDirectory.refresh()
-            await sharedStore.loadInitial(deviceFilter: sharedStore.deviceFilter)
-            await drainRealtimeJournal(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
-            try await catchUpAndStoreMissedItems(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
-            scheduleOutboundDrain()
-        } catch {
-            syncStatus = .error(error.localizedDescription)
+        let previous = catchUpTask
+        previous?.cancel()
+        catchUpTask = Task { [weak self] in
+            await previous?.value
+            var attempt = 0
+            while !Task.isCancelled {
+                guard let self, await !self.catchUp(keys: keys) else { return }
+                attempt += 1
+                try? await self.clock.sleep(min(60, OutboundRetryPolicy.delay(forAttempt: attempt)))
+            }
         }
     }
-    
+
+    /// - Returns: `false` if trying again soon could help.
+    private func catchUp(keys: DerivedKeys) async -> Bool {
+        do {
+            try await deviceDirectory.refresh()
+            // The current filter is kept so a reconnect does not change what is on screen.
+            await sharedStore.loadInitial(deviceFilter: sharedStore.deviceFilter)
+            await drainRealtimeJournal(channelId: keys.channelId, derivedKeys: keys)
+            try await catchUpAndStoreMissedItems(channelId: keys.channelId, derivedKeys: keys)
+            return true
+        } catch {
+            guard !Task.isCancelled else { return true }
+            lastCatchUpError = error.localizedDescription
+            syncStatus = .error(error.localizedDescription)
+            // Item failures have their own retry schedule or wait for the user.
+            return error is InboundSyncError
+        }
+    }
 }

@@ -445,18 +445,6 @@ final class DeviceIdentityAndSharedTests: XCTestCase {
         XCTAssertEqual(machine.reconnectAttempt, 0)
     }
 
-    func testRealtimeChannelOpenGateRejectsNestedReconnects() {
-        var gate = RealtimeChannelOpenGate()
-
-        XCTAssertTrue(gate.begin())
-        XCTAssertTrue(gate.isOpening)
-        XCTAssertFalse(gate.begin())
-
-        gate.end()
-        XCTAssertFalse(gate.isOpening)
-        XCTAssertTrue(gate.begin())
-    }
-
     func testRealtimeLifecycleActionRequiredStopsRetriesUntilExplicitStart() {
         var machine = RealtimeLifecycleMachine()
         _ = machine.start()

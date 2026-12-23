@@ -176,6 +176,53 @@ final class SharedItemsStoreRaceTests: XCTestCase {
         XCTAssertFalse(store.isLoading)
     }
 
+    func testRefreshingKeepsItemsOnScreenEvenWhenItFails() async {
+        let repository = ControlledClipboardRepository()
+        let store = SharedItemsStore(repository: repository)
+        let keys = testKeys()
+        store.configure(keys: keys)
+        func page(_ range: Range<Int>) -> [ClipboardItemRecord] {
+            range.map { index in
+                record(
+                    id: UUID(uuidString: String(format: "40000000-0000-0000-0000-%012d", index))!,
+                    deviceId: UUID(),
+                    preview: "Item \(index)",
+                    createdAt: Date(timeIntervalSince1970: 1_900_000_000 + Double(index))
+                )
+            }.reversed()
+        }
+        let initial = Task { await store.loadInitial() }
+        await repository.waitForRequestCount(1)
+        await repository.completeRequest(0, with: .success(page(0..<50)))
+        await initial.value
+
+        store.configure(keys: keys)
+        let failing = Task { await store.loadInitial() }
+        await repository.waitForRequestCount(2)
+        XCTAssertEqual(store.items.count, 50, "Still visible while loading")
+        await repository.completeRequest(1, with: .failure(URLError(.notConnectedToInternet)))
+        await failing.value
+        XCTAssertEqual(store.items.count, 50, "Still visible after a failure")
+        XCTAssertNotNil(store.errorMessage)
+
+        // 70 items arrived while offline: the page must continue from the new gap.
+        let newest = page(70..<120)
+        let recovered = Task { await store.loadInitial() }
+        await repository.waitForRequestCount(3)
+        await repository.completeRequest(2, with: .success(newest))
+        await recovered.value
+        XCTAssertEqual(store.items.count, 100)
+        XCTAssertNil(store.errorMessage)
+
+        let more = Task { await store.loadNextPage() }
+        await repository.waitForRequestCount(4)
+        let request = await repository.request(at: 3)
+        XCTAssertEqual(request.beforeId, newest.last?.id)
+        await repository.completeRequest(3, with: .success(page(20..<70)))
+        await more.value
+        XCTAssertEqual(store.items.count, 120)
+    }
+
     func testFiveHundredRowAvailabilityLookupsStayInMemory() {
         let items = (0..<500).map { index in
             LocalClipboardItem(

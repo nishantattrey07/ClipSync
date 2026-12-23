@@ -43,7 +43,7 @@ extension SyncEngine {
               let item = fetchLocalItem(id: itemId, context: context),
               item.outboundState != .synced else { return }
         guard applyTransition(.cancel, to: item) else { return }
-        clearPreparedUpload(item)
+        clearPreparedUploadForOtherChannel(item)
         saveContext(context, message: "Failed to cancel outbound sync")
         if currentOutboundItemId == itemId {
             outboundDrainTask?.cancel()
@@ -66,7 +66,7 @@ extension SyncEngine {
         guard let item = fetchLocalItem(id: itemId, context: context),
               item.outboundState != .synced else { return }
         guard applyTransition(.queueManual, to: item) else { return }
-        clearPreparedUpload(item)
+        clearPreparedUploadForOtherChannel(item)
         if saveContext(context, message: "Failed to enqueue manual sync") {
             scheduleOutboundDrain()
         }
@@ -79,6 +79,7 @@ extension SyncEngine {
     func scheduleOutboundDrain() {
         guard isRunning,
               appState.derivedKeys != nil,
+              appState.isDeviceRegistered,
               outboundDrainTask == nil else { return }
         outboundRetryTask?.cancel()
         outboundRetryTask = nil
@@ -375,6 +376,15 @@ extension SyncEngine {
             item.pendingChannelId = appState.derivedKeys?.channelId
         }
         return saveContext(context, message: "Failed to enqueue automatic sync")
+    }
+
+    /// An item ID may already be stored with these exact bytes, so a retry must send them again.
+    /// Only sending to a different channel may encrypt the item anew.
+    private func clearPreparedUploadForOtherChannel(_ item: LocalClipboardItem) {
+        guard let pending = item.pendingChannelId,
+              let current = appState.derivedKeys?.channelId,
+              pending != current else { return }
+        clearPreparedUpload(item)
     }
 
     func clearPreparedUpload(_ item: LocalClipboardItem) {

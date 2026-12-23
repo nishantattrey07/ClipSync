@@ -26,7 +26,22 @@ public final class KeychainHelper {
 
 #if CLIPSYNC_DEV
     // Development builds never touch the Keychain: values live only in this process.
-    private var memory: [String: Data] = [:]
+    private var memory: [String: Data] = localServerCredentials()
+
+    /// Made-up credentials for a fake server on this Mac. Any other address is refused.
+    private static func localServerCredentials() -> [String: Data] {
+        let environment = ProcessInfo.processInfo.environment
+        guard let url = environment["CLIPSYNC_DEV_URL"],
+              URL(string: url)?.host == "127.0.0.1",
+              let secret = environment["CLIPSYNC_DEV_SECRET"] else { return [:] }
+        let credentials = AppCredentials(
+            supabaseURL: url,
+            publishableKey: "local-test-key",
+            clipboardSecret: secret
+        )
+        guard let data = try? JSONEncoder().encode(credentials) else { return [:] }
+        return [credentialsKey: data]
+    }
 
     private func saveData(key: String, data: Data) throws { memory[key] = data }
 

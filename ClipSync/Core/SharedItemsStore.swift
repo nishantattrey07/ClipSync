@@ -112,11 +112,14 @@ public final class SharedItemsStore: ObservableObject {
         guard let keys else { return }
         invalidateQuery()
         let generation = queryGeneration
-        self.deviceFilter = deviceFilter
-        items = []
-        cursor = nil
-        hasMore = true
-        errorMessage = nil
+        // Refreshing the same list keeps it on screen, including when the fetch fails.
+        if self.deviceFilter != deviceFilter {
+            self.deviceFilter = deviceFilter
+            items = []
+            cursor = nil
+            hasMore = true
+            errorMessage = nil
+        }
         await loadPage(
             generation: generation,
             channelId: keys.channelId,

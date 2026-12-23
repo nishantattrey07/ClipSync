@@ -65,7 +65,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         if count == 0 {
                             AppLogger.shared.info("Local DB is empty — auto-restoring from cloud", category: .sync)
-                            let restored = await AppDependencies.shared.syncEngine.restoreFromCloud(limit: 50)
+                            let restored = await AppDependencies.shared.syncEngine.restoreFromCloud(limit: 50, isAutomatic: true)
                             AppLogger.shared.info("Auto-restore complete: \(restored) items recovered", category: .sync)
                         }
                     }

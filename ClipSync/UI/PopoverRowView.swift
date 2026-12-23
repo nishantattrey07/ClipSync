@@ -8,6 +8,7 @@ struct PopoverRowView: View {
     @State private var imagePreview: ImageHoverPreview?
     @State private var isHoveringRow = false
     @State private var showDeleteConfirmation = false
+    @State private var showUnbookmarkConfirmation = false
     @State private var deletionErrorMessage: String?
     
     private let cachedFullText: String
@@ -169,11 +170,11 @@ struct PopoverRowView: View {
                     HStack(spacing: 2) {
                         // Bookmark Button
                         Button(action: {
-                            item.isBookmarked.toggle()
-                            do {
-                                try modelContext.save()
-                            } catch {
-                                AppLogger.shared.error("Failed to update bookmark", category: .database, error: error)
+                            if item.isBookmarked,
+                               ClipboardHistoryStore.wouldBeRemovedWithoutBookmark(item, context: modelContext) {
+                                showUnbookmarkConfirmation = true
+                            } else {
+                                setBookmarked(!item.isBookmarked)
                             }
                         }) {
                             Image(systemName: item.isBookmarked ? "star.fill" : "star")
@@ -300,6 +301,16 @@ struct PopoverRowView: View {
         } message: {
             Text("This removes the local copy. Already-synced cloud history is unchanged.")
         }
+        .confirmationDialog(
+            "Remove this bookmark?",
+            isPresented: $showUnbookmarkConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Bookmark", role: .destructive) { setBookmarked(false) }
+            Button("Keep Bookmark", role: .cancel) {}
+        } message: {
+            Text("This item is older than your history keeps, so ClipSync will delete it once it is no longer bookmarked.")
+        }
         .alert(
             "Couldn’t Delete Item",
             isPresented: Binding(
@@ -313,20 +324,23 @@ struct PopoverRowView: View {
         }
     }
 
-    private func deleteItem() {
-        syncEngine.cancelSync(itemId: item.id)
-        let itemId = item.id
+    private func setBookmarked(_ bookmarked: Bool) {
+        item.isBookmarked = bookmarked
         do {
-            guard let freshItem = try modelContext.fetch(
-                FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == itemId })
-            ).first else {
-                deletionErrorMessage = "This item is no longer present in local history."
-                return
-            }
-            modelContext.delete(freshItem)
             try modelContext.save()
         } catch {
             modelContext.rollback()
+            AppLogger.shared.error("Failed to update bookmark", category: .database, error: error)
+        }
+    }
+
+    private func deleteItem() {
+        let itemId = item.id
+        do {
+            if try !syncEngine.deleteLocalItem(id: itemId) {
+                deletionErrorMessage = "This item is no longer present in local history."
+            }
+        } catch {
             AppLogger.shared.error("Failed to delete clipboard item", category: .database, error: error)
             deletionErrorMessage = "ClipSync couldn’t update local history: \(error.localizedDescription)"
         }

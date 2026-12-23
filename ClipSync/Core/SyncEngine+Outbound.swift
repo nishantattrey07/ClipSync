@@ -50,6 +50,17 @@ extension SyncEngine {
         }
     }
 
+    /// Removes the local copy. Any copy already in the cloud is unchanged.
+    /// - Returns: `false` if the item was already gone.
+    public func deleteLocalItem(id: UUID) throws -> Bool {
+        guard let context = modelContext else { return false }
+        // Delete before cancelling: cancelling erases the evidence that an upload was attempted.
+        let isUploading = currentOutboundItemId == id
+        let deleted = try ClipboardHistoryStore.delete(id: id, context: context, deletedItems: deletedItems)
+        if isUploading { outboundDrainTask?.cancel() }
+        return deleted
+    }
+
     public func syncItemManually(itemId: UUID) {
         guard let context = modelContext else { return }
         guard let item = fetchLocalItem(id: itemId, context: context),
@@ -101,16 +112,24 @@ extension SyncEngine {
     }
 
     func uploadQueuedItem(id: UUID, keys: DerivedKeys, context: ModelContext) async {
-        guard let item = fetchLocalItem(id: id, context: context) else { return }
+        guard let queued = fetchLocalItem(id: id, context: context) else { return }
         let identity: DeviceIdentity
         let prepared: PreparedOutboundUpload
         do {
             identity = try deviceIdentityStore.requireIdentity()
-            prepared = try await prepareUpload(for: item, keys: keys, context: context)
+            prepared = try await prepareUpload(for: queued, keys: keys, context: context)
         } catch {
-            markOutboundFailure(item, error: error, context: context)
+            if let fresh = fetchLocalItem(id: id, context: context) {
+                markOutboundFailure(fresh, error: error, context: context)
+            }
             return
         }
+
+        // The item can be deleted during any suspension, so fetch it again after each one and
+        // keep plain copies of the values the upload needs.
+        guard let item = fetchLocalItem(id: id, context: context) else { return }
+        let kind = item.clipboardKind
+        let mimeType = item.mimeType
 
         guard applyTransition(.beginUpload, to: item) else { return }
         guard saveContext(context, message: "Failed to mark queued item as uploading") else {
@@ -124,9 +143,9 @@ extension SyncEngine {
         syncStatus = .sending
 
         do {
-            if item.clipboardKind == .text {
+            if kind == .text {
                 _ = try await outboundRepository.insertClipboardItem(
-                    id: item.id,
+                    id: id,
                     channelId: keys.channelId,
                     deviceId: identity.deviceId,
                     deviceSecret: identity.secret,
@@ -142,11 +161,11 @@ extension SyncEngine {
                     throw ClipboardRepositoryError.invalidUploadPayload
                 }
                 let storagePath = try await outboundRepository.uploadImage(
-                    id: item.id,
+                    id: id,
                     data: encryptedImage
                 )
                 _ = try await outboundRepository.insertClipboardItem(
-                    id: item.id,
+                    id: id,
                     channelId: keys.channelId,
                     deviceId: identity.deviceId,
                     deviceSecret: identity.secret,
@@ -155,7 +174,7 @@ extension SyncEngine {
                     ciphertext: nil,
                     imagePath: storagePath,
                     thumbnailCiphertext: prepared.thumbnailCiphertext,
-                    mimeType: item.mimeType
+                    mimeType: mimeType
                 )
             }
 
@@ -189,8 +208,10 @@ extension SyncEngine {
         keys: DerivedKeys,
         context: ModelContext
     ) async throws -> PreparedOutboundUpload {
+        let itemId = item.id
         let prepared = try await outboundPayloadPreparer.prepare(item, keys: keys)
         guard prepared.requiresPersistence else { return prepared }
+        guard let item = fetchLocalItem(id: itemId, context: context) else { throw CancellationError() }
         item.pendingChannelId = keys.channelId
         item.pendingCiphertext = prepared.ciphertext
         item.pendingEncryptedImage = prepared.encryptedImage

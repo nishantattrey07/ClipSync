@@ -127,6 +127,7 @@ struct SyncEngineDependencies {
     let cursorStore: any SyncCursorStoring
     let notificationCenter: NotificationCenter
     let clock: SyncClock
+    var deletedItems: DeletedItemLog = .shared
 
     static func live() -> SyncEngineDependencies {
         SyncEngineDependencies(

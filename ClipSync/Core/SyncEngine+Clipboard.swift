@@ -24,7 +24,11 @@ extension SyncEngine {
     
     /// Restores cloud items into the local SwiftData database.
     /// Used by the Settings "Restore from Cloud" button and auto-restore on empty DB.
-    public func restoreFromCloud(limit: Int = 50, since: Date? = nil) async -> Int {
+    public func restoreFromCloud(
+        limit: Int = 50,
+        since: Date? = nil,
+        isAutomatic: Bool = false
+    ) async -> Int {
         guard let derivedKeys = appState.derivedKeys else { return 0 }
         let channelId = derivedKeys.channelId
         
@@ -70,12 +74,24 @@ extension SyncEngine {
                 if records.count < fetchLimit { break }
             }
             
+            if isAutomatic {
+                // An empty history can be the user's own choice; do not undo deletions.
+                allRecords.removeAll { deletedItems.contains($0.id) }
+            } else {
+                // Clear these before journaling so a retried download is also accepted.
+                try deletedItems.remove(allRecords.map(\.id))
+            }
+
             var restoredCount = 0
             try inboundJournal.enqueue(allRecords)
 
             for record in allRecords {
                 do {
-                    try await persistIncomingItem(record, derivedKeys: derivedKeys)
+                    try await persistIncomingItem(
+                        record,
+                        derivedKeys: derivedKeys,
+                        origin: isAutomatic ? .cloud : .restore
+                    )
                     try inboundJournal.remove(id: record.id)
                     sharedStore.clearInboundFailure(id: record.id)
                     restoredCount += 1
@@ -134,8 +150,7 @@ extension SyncEngine {
                 existing.isBookmarked = true
                 existing.rawData = existing.rawData ?? item.rawData
                 existing.thumbnailData = existing.thumbnailData ?? item.thumbnailData
-                saveContext(context, message: "Failed to bookmark shared item")
-                return true
+                return saveContext(context, message: "Failed to bookmark shared item")
             }
 
             let localItem = LocalClipboardItem(
@@ -152,7 +167,7 @@ extension SyncEngine {
                 thumbnailData: item.thumbnailData,
                 mimeType: item.mimeType
             )
-            guard let persistedId = onLocalItemCopied?(localItem, .cloud),
+            guard let persistedId = onLocalItemCopied?(localItem, .restore),
                   persistedId == item.id,
                   let persisted = try context.fetch(
                     FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.id == persistedId })
@@ -160,8 +175,7 @@ extension SyncEngine {
                 throw SharedItemsError.contentUnavailable
             }
             persisted.isBookmarked = true
-            saveContext(context, message: "Failed to persist shared bookmark")
-            return true
+            return saveContext(context, message: "Failed to persist shared bookmark")
         } catch {
             syncStatus = .error(error.localizedDescription)
             return false

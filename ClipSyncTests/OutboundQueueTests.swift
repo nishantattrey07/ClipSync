@@ -503,6 +503,26 @@ final class OutboundQueueTests: XCTestCase {
         XCTAssertTrue(journal.pending(channelId: channelId).isEmpty)
     }
 
+    func testDeletingAnItemDuringItsUploadStopsCleanlyAndIsRemembered() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let item = makeItem(state: .pending)
+        context.insert(item)
+        try context.save()
+        let itemId = item.id
+
+        let repository = DeletingOutboundRepository()
+        let engine = makeEngine(repository: repository)
+        engine.modelContext = context
+        repository.onInsert = { _ = try? engine.deleteLocalItem(id: itemId) }
+
+        await engine.uploadQueuedItem(id: itemId, keys: testKeys(), context: context)
+
+        XCTAssertEqual(repository.insertCount, 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<LocalClipboardItem>()), 0)
+        XCTAssertTrue(engine.deletedItems.contains(itemId))
+    }
+
     private func makeContainer() throws -> ModelContainer {
         let schema = ClipSyncSchema.current
         return try ModelContainer(
@@ -1001,4 +1021,29 @@ private final class FakeCursorStore: SyncCursorStoring {
     private var cursors: [String: SyncCursor] = [:]
     func save(_ cursor: SyncCursor) { cursors[cursor.channelId] = cursor }
     func load(channelId: String) -> SyncCursor? { cursors[channelId] }
+}
+
+@MainActor
+private final class DeletingOutboundRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+    var onInsert: (() -> Void)?
+    private(set) var insertCount = 0
+
+    func insertClipboardItem(
+        id: UUID, channelId: String, deviceId: UUID, deviceSecret: String, kind: String,
+        payloadVersion: Int16, ciphertext: String?, imagePath: String?,
+        thumbnailCiphertext: String?, mimeType: String?
+    ) async throws -> ClipboardInsertResult {
+        insertCount += 1
+        onInsert?()
+        return .inserted
+    }
+
+    func uploadImage(id: UUID, data: Data) async throws -> String { "\(id.uuidString).enc" }
+
+    func fetchCloudItems(
+        channelId: String, limit: Int, beforeTimestampMicroseconds: Int64?,
+        beforeId: UUID?, deviceId: UUID?
+    ) async throws -> [ClipboardItemRecord] { [] }
+
+    func downloadImage(path: String) async throws -> Data { Data() }
 }

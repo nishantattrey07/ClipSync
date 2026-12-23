@@ -128,7 +128,8 @@ extension SyncEngine {
 
     func persistIncomingItem(
         _ item: ClipboardItemRecord,
-        derivedKeys: DerivedKeys
+        derivedKeys: DerivedKeys,
+        origin: PersistenceOrigin = .cloud
     ) async throws {
         syncStatus = .receiving
 
@@ -138,7 +139,7 @@ extension SyncEngine {
             currentDeviceId: deviceIdentityStore.deviceId
         )
 
-        guard let persistedId = onLocalItemCopied?(localItem, .cloud),
+        guard let persistedId = onLocalItemCopied?(localItem, origin),
               persistedId == item.id else {
             throw InboundSyncError.localPersistenceFailed
         }

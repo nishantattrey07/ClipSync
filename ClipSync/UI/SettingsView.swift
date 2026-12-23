@@ -455,6 +455,8 @@ public struct DataSettingsView: View {
     @State private var isRestoring = false
     @State private var restoreResult: String?
     @State private var showClearConfirmation = false
+    @State private var isExporting = false
+    @State private var exportResult: String?
 
     public init(syncEngine: SyncEngine) {
         self.syncEngine = syncEngine
@@ -475,6 +477,28 @@ public struct DataSettingsView: View {
                 Label("Bookmarked items are always preserved.", systemImage: "star.fill")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            SettingsSection(
+                "Bookmarks",
+                detail: "Save a copy of every bookmark as ordinary files. Exported files are not encrypted."
+            ) {
+                Button(action: exportBookmarks) {
+                    if isExporting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Export Bookmarks…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .disabled(isExporting)
+                if let exportResult {
+                    Text(exportResult)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
 
             Divider()
@@ -544,6 +568,37 @@ public struct DataSettingsView: View {
         .frame(width: 150)
     }
 
+    private func exportBookmarks() {
+        guard let context = syncEngine.modelContext else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = "Choose where to save your bookmarks."
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+
+        isExporting = true
+        exportResult = nil
+        Task {
+            do {
+                let result = try await BookmarkExporter.export(
+                    BookmarkExporter.bookmarks(in: context),
+                    to: destination
+                )
+                exportResult = "Exported \(result.count) bookmark\(result.count == 1 ? "" : "s") to \(result.folder.lastPathComponent)."
+                if result.missingContentCount > 0 {
+                    exportResult? += " \(result.missingContentCount) had no saved content, so only their details were exported."
+                }
+                NSWorkspace.shared.activateFileViewerSelecting([result.folder])
+            } catch {
+                AppLogger.shared.error("Bookmark export failed", category: .database, error: error)
+                exportResult = "Export failed: \(error.localizedDescription)"
+            }
+            isExporting = false
+        }
+    }
+
     private func clearHistory() {
         guard let context = syncEngine.modelContext else { return }
         ClipboardHistoryStore.clearAllNonBookmarked(context: context)
@@ -567,7 +622,7 @@ public struct DataSettingsView: View {
                 limit = 200
             }
             let count = await syncEngine.restoreFromCloud(limit: limit, since: since)
-            restoreResult = "Restored \(count) item\(count == 1 ? "" : "s")."
+            restoreResult = "Restored \(count) item\(count == 1 ? "" : "s"). Items older than your retention setting are removed again unless you bookmark them."
             isRestoring = false
         }
     }

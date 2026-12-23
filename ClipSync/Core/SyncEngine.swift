@@ -8,6 +8,8 @@ public final class SyncEngine: ObservableObject {
     public enum PersistenceOrigin {
         case localCapture
         case cloud
+        /// The user asked for this item, so an earlier local deletion no longer applies.
+        case restore
     }
 
     public enum SyncStatus {
@@ -39,6 +41,7 @@ public final class SyncEngine: ObservableObject {
     let cursorStore: any SyncCursorStoring
     let notificationCenter: NotificationCenter
     let clock: SyncClock
+    let deletedItems: DeletedItemLog
     let localItemFactory = LocalClipboardItemFactory()
     let outboundPayloadPreparer = OutboundPayloadPreparer()
     let inboundPayloadDecoder: InboundPayloadDecoder
@@ -72,6 +75,7 @@ public final class SyncEngine: ObservableObject {
         self.cursorStore = dependencies.cursorStore
         self.notificationCenter = dependencies.notificationCenter
         self.clock = dependencies.clock
+        self.deletedItems = dependencies.deletedItems
         self.inboundPayloadDecoder = InboundPayloadDecoder(repository: dependencies.clipboardRepository)
         clipboardMonitor.onClipboardChanged = { [weak self] content in
             self?.handleClipboardChange(content)

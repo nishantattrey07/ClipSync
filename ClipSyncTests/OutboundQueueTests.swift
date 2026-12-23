@@ -656,6 +656,27 @@ final class OutboundQueueTests: XCTestCase {
         XCTAssertFalse(wasCancelled.contains(true))
     }
 
+    func testQuickCopiesAreAllSavedInOrder() async throws {
+        let engine = makeEngine()
+        var saved: [String] = []
+        let existingId = UUID()
+        engine.onLocalItemCopied = { item, _ in
+            saved.append(item.preview)
+            return item.preview == "third" ? existingId : item.id
+        }
+        for text in ["first", "second", "third"] { engine.handleClipboardChange(.text(text)) }
+        engine.handleClipboardChange(.unsupported)
+        await waitUntil { saved.count == 3 }
+
+        XCTAssertEqual(saved, ["first", "second", "third"])
+        await waitUntil { engine.activeItemId == existingId }
+        if case .error(let message) = engine.syncStatus { XCTFail(message) }
+
+        engine.handleClipboardChange(.tooLarge)
+        await waitUntil { if case .error = engine.syncStatus { true } else { false } }
+        XCTAssertEqual(engine.activeItemId, existingId, "Nothing new was saved")
+    }
+
     private func makeContainer() throws -> ModelContainer {
         let schema = ClipSyncSchema.current
         return try ModelContainer(

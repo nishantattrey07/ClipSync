@@ -4,6 +4,8 @@ import Combine
 public enum ClipboardContent: Sendable {
     case text(String, rtfData: Data? = nil)
     case image(data: Data, mimeType: String, thumbnailData: Data?)
+    /// Larger than ClipSync stores. Unlike unsupported content, the user is told about it.
+    case tooLarge
     case unsupported
 }
 
@@ -12,6 +14,8 @@ public final class ClipboardMonitor: ObservableObject {
     @Published public var lastChangeCount: Int = 0
     private var monitorTask: Task<Void, Never>?
     private var processingTask: Task<Void, Never>?
+    /// A change whose content has not appeared yet, with the number of checks left.
+    private var emptyChange: (count: Int, checksLeft: Int)?
     public var onClipboardChanged: ((ClipboardContent) -> Void)?
     
     private let pasteboard: NSPasteboard
@@ -20,7 +24,7 @@ public final class ClipboardMonitor: ObservableObject {
         self.pasteboard = pasteboard ?? BuildIsolation.pasteboard
     }
     
-    public func startMonitoring(interval: TimeInterval = 1.0) {
+    public func startMonitoring(interval: TimeInterval = 0.25) {
         guard monitorTask == nil else { return } // Idempotent start
         
         lastChangeCount = pasteboard.changeCount
@@ -28,10 +32,13 @@ public final class ClipboardMonitor: ObservableObject {
         monitorTask = Task { [weak self] in
             AppLogger.shared.info("Task loop started. Initial changeCount: \(self?.lastChangeCount ?? 0)", category: .clipboard)
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                await MainActor.run {
-                    self?.checkForChanges()
-                }
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled, let self else { return }
+                guard self.hasUnreadChange else { continue }
+                // Apps clear the pasteboard before writing, so give them time to finish.
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+                self.readChange()
             }
             AppLogger.shared.info("Task loop cancelled", category: .clipboard)
         }
@@ -44,32 +51,43 @@ public final class ClipboardMonitor: ObservableObject {
         processingTask = nil
     }
     
-    private func checkForChanges() {
+    private var hasUnreadChange: Bool {
+        pasteboard.changeCount != lastChangeCount || emptyChange != nil
+    }
+
+    private func readChange() {
         let currentCount = pasteboard.changeCount
-        guard currentCount != lastChangeCount else { return }
-        AppLogger.shared.debug("Change detected! Old: \(lastChangeCount), New: \(currentCount)", category: .clipboard)
+        // ClipSync's own write, or a newer copy, replaces a change that is still empty.
+        if let emptyChange, emptyChange.count != currentCount { self.emptyChange = nil }
+        guard currentCount != lastChangeCount || emptyChange != nil else { return }
         lastChangeCount = currentCount
 
-        guard !ContentProcessor.isConcealed(pasteboard.types ?? []) else {
+        let types = pasteboard.types ?? []
+        guard !types.isEmpty else {
+            let checksLeft = (emptyChange?.checksLeft ?? Self.emptyChangeChecks) - 1
+            emptyChange = checksLeft > 0 ? (currentCount, checksLeft) : nil
+            return
+        }
+        emptyChange = nil
+
+        guard !ContentProcessor.isConcealed(types) else {
             AppLogger.shared.debug("Skipped content its app marked as private", category: .clipboard)
             return
         }
 
         let snapshot = ContentProcessor.captureClipboard(pasteboard)
-        processingTask?.cancel()
+        // Copies are handled in order, and a later one never cancels an earlier one.
+        let previous = processingTask
         processingTask = Task { [weak self] in
+            await previous?.value
             let content = await ContentProcessor.process(snapshot)
             guard !Task.isCancelled, let self else { return }
-            if let content {
-                AppLogger.shared.debug("Successfully processed clipboard content", category: .clipboard)
-                self.onClipboardChanged?(content)
-            } else {
-                AppLogger.shared.debug("Clipboard content was unsupported", category: .clipboard)
-            }
-            self.processingTask = nil
+            self.onClipboardChanged?(content)
         }
     }
-    
+
+    private static let emptyChangeChecks = 8
+
     public func writeToClipboard(_ content: ClipboardContent) {
         pasteboard.clearContents()
         switch content {
@@ -84,10 +102,11 @@ public final class ClipboardMonitor: ObservableObject {
             if let image = NSImage(data: data) {
                 pasteboard.writeObjects([image])
             }
-        case .unsupported:
+        case .tooLarge, .unsupported:
             break
         }
         // Update change count so we don't trigger our own listener
         lastChangeCount = pasteboard.changeCount
+        emptyChange = nil
     }
 }

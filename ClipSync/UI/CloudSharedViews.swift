@@ -152,9 +152,10 @@ struct CloudSharedTabView: View {
     
     private var filteredCloudItems: [SharedClipboardItem] {
         guard !searchText.isEmpty else { return store.items }
-        let query = searchText.lowercased()
         return store.items.filter { item in
-            item.preview.lowercased().contains(query)
+            ClipboardSearch.matches(searchText, preview: item.preview) {
+                item.kind == .text ? item.rawData : nil
+            }
         }
     }
 
@@ -192,24 +193,12 @@ struct CloudRowView: View {
     @State private var previewLoadTask: Task<Void, Never>?
     @State private var isBookmarking = false
 
-    private var detectedURL: URL? {
-        guard item.kind == .text,
-              let rawData = item.rawData,
-              let text = String(data: rawData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let url = URL(string: text),
-              let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme),
-              url.host != nil else {
-            return nil
-        }
-        return url
-    }
-    
     var body: some View {
         let localState = localAvailability.state(for: item.id)
+        let presentation = ClipboardRowPresentation.of(item)
         HStack(alignment: .top, spacing: 10) {
             // Thumbnail for images
-            if item.kind == .image, let imageData = item.thumbnailData ?? item.rawData, let nsImage = NSImage(data: imageData) {
+            if item.kind == .image, let nsImage = presentation.thumbnail {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -223,15 +212,12 @@ struct CloudRowView: View {
                             imagePreview = nil
                             return
                         }
-                        if let preview = ImageHoverPreview.decode(item.rawData) {
-                            imagePreview = preview
-                            return
-                        }
                         previewLoadTask = Task {
                             let data = try? await SharedItemsStore.shared
                                 .ensureFullContent(id: item.id).rawData
+                            let preview = await ImageHoverPreview.load(data)
                             guard !Task.isCancelled else { return }
-                            imagePreview = ImageHoverPreview.decode(data)
+                            imagePreview = preview
                         }
                     }
                     .popover(item: $imagePreview, arrowEdge: .leading) { preview in
@@ -249,8 +235,8 @@ struct CloudRowView: View {
                     sharedFailureView(failure)
                 }
 
-                if let detectedURL {
-                    URLPreviewView(url: detectedURL)
+                if let url = presentation.url {
+                    URLPreviewView(url: url)
                 }
                 
                 HStack {

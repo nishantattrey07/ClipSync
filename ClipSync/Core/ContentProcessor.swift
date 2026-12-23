@@ -76,13 +76,13 @@ public final class ContentProcessor {
         )
     }
 
-    nonisolated public static func process(_ snapshot: ClipboardSnapshot) async -> ClipboardContent? {
+    nonisolated public static func process(_ snapshot: ClipboardSnapshot) async -> ClipboardContent {
         await Task.detached(priority: .utility) {
             processSnapshot(snapshot)
         }.value
     }
 
-    nonisolated static func processSnapshot(_ snapshot: ClipboardSnapshot) -> ClipboardContent? {
+    nonisolated static func processSnapshot(_ snapshot: ClipboardSnapshot) -> ClipboardContent {
         if snapshot.containsFileURLs, !snapshot.fileURLs.isEmpty {
             if snapshot.fileURLs.count == 1,
                isImageFile(snapshot.fileURLs[0]),
@@ -90,6 +90,12 @@ public final class ContentProcessor {
                 return image
             }
             return .text(snapshot.fileURLs.map(\.path).joined(separator: "\n"), rtfData: nil)
+        }
+
+        // Spreadsheets and word processors add a picture of the text they copy.
+        if snapshot.imageData != nil, snapshot.rtfData != nil,
+           let text = snapshot.text, isMeaningfulText(text) {
+            return .text(text, rtfData: snapshot.rtfData)
         }
 
         if let imageData = snapshot.imageData,
@@ -106,7 +112,24 @@ public final class ContentProcessor {
         if let text = snapshot.text {
             return .text(text, rtfData: snapshot.rtfData)
         }
+        if let imageData = snapshot.imageData, isImageTooLarge(imageData) { return .tooLarge }
         return .unsupported
+    }
+
+    /// Text that is more than a placeholder for, or a link to, the image beside it.
+    nonisolated private static func isMeaningfulText(_ text: String) -> Bool {
+        let placeholders = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}"))
+        let trimmed = text.trimmingCharacters(in: placeholders)
+        guard !trimmed.isEmpty else { return false }
+        let isOnlyLink = !trimmed.contains(where: \.isWhitespace) && URL(string: trimmed)?.scheme != nil
+        return !isOnlyLink
+    }
+
+    nonisolated private static func isImageTooLarge(_ data: Data) -> Bool {
+        guard isSourceImageSizeAllowed(data.count) else { return true }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceCopyPropertiesAtIndex(source, 0, nil) != nil else { return false }
+        return !imageDimensionsAreAllowed(source)
     }
 
     nonisolated private static func isImageFile(_ url: URL) -> Bool {
@@ -146,14 +169,53 @@ public final class ContentProcessor {
         }
         guard let image = CGImageSourceCreateImageAtIndex(source, 0, [
             kCGImageSourceShouldCache: false
-        ] as CFDictionary),
-              let encoded = encode(
+        ] as CFDictionary) else { return nil }
+        // JPEG has no transparency and would turn it black or white.
+        if hasTransparency(image),
+           let png = encode(image, type: UTType.png.identifier as CFString, properties: [:]),
+           isSourceImageSizeAllowed(png.count) {
+            return (png, "image/png")
+        }
+        guard let encoded = encode(
                 image,
                 type: UTType.jpeg.identifier as CFString,
                 properties: [kCGImageDestinationLossyCompressionQuality: 0.85]
               ),
               isSourceImageSizeAllowed(encoded.count) else { return nil }
         return (encoded, "image/jpeg")
+    }
+
+    /// Many opaque images carry an alpha channel, so its values decide.
+    nonisolated static func hasTransparency(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: break
+        }
+        let width = image.width, height = image.height
+        guard width <= maxImageDimension, height <= maxImageDimension,
+              width * height <= maxDecodedPixelCount else { return false }
+        var alpha = [UInt8](repeating: 0, count: width * height)
+        return alpha.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            // A stray pixel is a drawing artefact; even small rounded corners exceed this share.
+            return buffer.count { $0 < 255 } > buffer.count / 20_000
+        }
+    }
+
+    nonisolated static func downsampledImage(from data: Data, maximumPixelSize: Int) -> CGImage? {
+        guard let source = validatedImageSource(data) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
     }
 
     nonisolated public static func generateThumbnail(from data: Data) -> Data? {
@@ -236,7 +298,7 @@ public final class ContentProcessor {
         switch content {
         case .text(let string, _): return string.data(using: .utf8)
         case .image(let data, _, _): return data
-        case .unsupported: return nil
+        case .tooLarge, .unsupported: return nil
         }
     }
 
@@ -244,7 +306,7 @@ public final class ContentProcessor {
         switch content {
         case .text(let string, _): return string.utf8.count <= 5_000_000
         case .image(let data, _, _): return data.count <= 50_000_000
-        case .unsupported: return false
+        case .tooLarge, .unsupported: return false
         }
     }
 

@@ -13,7 +13,6 @@ extension SyncEngine {
         }
         
         let itemId = UUID()
-        self.activeItemId = itemId
         let shouldAutoSync = preferences.autoSyncEnabled
         guard let localItem = await localItemFactory.makeItem(
             from: content,
@@ -30,6 +29,7 @@ extension SyncEngine {
             syncStatus = .error("Failed to save clipboard item")
             return
         }
+        activeItemId = persistedItemId
         
         if shouldAutoSync {
             if enqueueAutomaticSync(itemId: persistedItemId) {
@@ -344,7 +344,14 @@ extension SyncEngine {
         error: Error,
         context: ModelContext
     ) {
-        if OutboundRetryPolicy.isRetryable(error) {
+        let isRetryable = OutboundRetryPolicy.isRetryable(error)
+        // The message can quote server data, so only its type and code are logged.
+        AppLogger.shared.warning(
+            "Upload failed: item \(item.id), attempt \(item.syncAttemptCount), "
+                + "\(SupabaseFailure.logDescription(error)), \(isRetryable ? "will retry" : "needs attention")",
+            category: .sync
+        )
+        if isRetryable {
             let retryAt = clock.now().addingTimeInterval(
                 OutboundRetryPolicy.delay(forAttempt: max(1, item.syncAttemptCount))
             )

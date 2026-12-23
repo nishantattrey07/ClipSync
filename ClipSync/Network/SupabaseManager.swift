@@ -213,6 +213,17 @@ enum SupabaseFailure {
         return error.message.localizedCaseInsensitiveContains("object not found")
     }
 
+    /// The kind of error without its message, which can contain request data.
+    static func logDescription(_ error: Error) -> String {
+        switch error {
+        case let error as PostgrestError: "PostgrestError \(error.code ?? "without code")"
+        case let error as StorageError: "StorageError \(error.statusCode ?? "without code")"
+        case let error as HTTPError: "HTTPError \(error.response.statusCode)"
+        case let error as URLError: "URLError \(error.code.rawValue)"
+        default: String(describing: type(of: error))
+        }
+    }
+
     private static func isRejectedKey(_ message: String) -> Bool {
         ["invalid api key", "no api key", "invalid jwt"].contains {
             message.localizedCaseInsensitiveContains($0)

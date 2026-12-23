@@ -38,7 +38,7 @@ struct LocalClipboardItemFactory {
             rtfData = nil
             thumbnailData = thumbnail
             mimeType = mime
-        case .unsupported:
+        case .tooLarge, .unsupported:
             return nil
         }
 

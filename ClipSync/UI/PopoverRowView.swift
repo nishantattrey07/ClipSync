@@ -11,98 +11,15 @@ struct PopoverRowView: View {
     @State private var showUnbookmarkConfirmation = false
     @State private var deletionErrorMessage: String?
     
-    private let cachedFullText: String
-    private let cachedDetectedURL: URL?
-    private let cachedDetectedColor: NSColor?
-    
-    // Static regex patterns — compiled once, not per-render per-row
-    private static let rgbPattern = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/
-    private static let hslPattern = /hsla?\(\s*(\d+)\s*,\s*(\d+)%\s*,\s*(\d+)%\s*(?:,\s*([\d.]+))?\s*\)/
+    private let presentation: ClipboardRowPresentation
+    @State private var previewLoadTask: Task<Void, Never>?
 
     init(item: LocalClipboardItem, syncEngine: SyncEngine) {
         self.item = item
         self._syncEngine = ObservedObject(wrappedValue: syncEngine)
-        self.cachedFullText = Self.computeFullText(item: item)
-        self.cachedDetectedURL = Self.computeDetectedURL(item: item)
-        self.cachedDetectedColor = Self.computeDetectedColor(item: item)
+        self.presentation = ClipboardRowPresentation.of(item)
     }
-    
-    /// Proper HSL → RGB conversion (HSL lightness ≠ HSB brightness)
-    private static func hslToNSColor(h: CGFloat, s: CGFloat, l: CGFloat, a: CGFloat) -> NSColor {
-        // If saturation is 0, it's a shade of grey
-        guard s > 0 else {
-            return NSColor(red: l, green: l, blue: l, alpha: a)
-        }
-        
-        let q = l < 0.5 ? l * (1.0 + s) : l + s - l * s
-        let p = 2.0 * l - q
-        
-        func hueToRGB(_ p: CGFloat, _ q: CGFloat, _ t: CGFloat) -> CGFloat {
-            var t = t
-            if t < 0 { t += 1.0 }
-            if t > 1 { t -= 1.0 }
-            if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
-            if t < 1.0 / 2.0 { return q }
-            if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
-            return p
-        }
-        
-        let r = hueToRGB(p, q, h + 1.0 / 3.0)
-        let g = hueToRGB(p, q, h)
-        let b = hueToRGB(p, q, h - 1.0 / 3.0)
-        
-        return NSColor(red: r, green: g, blue: b, alpha: a)
-    }
-    
-    private static func computeFullText(item: LocalClipboardItem) -> String {
-        if item.clipboardKind == .text, let data = item.rawData, let text = String(data: data, encoding: .utf8) {
-            return text
-        }
-        return item.preview
-    }
-    
-    private static func computeDetectedURL(item: LocalClipboardItem) -> URL? {
-        guard item.clipboardKind == .text else { return nil }
-        let text = computeFullText(item: item).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: text),
-              let scheme = url.scheme,
-              ["http", "https"].contains(scheme.lowercased()),
-              url.host != nil else {
-            return nil
-        }
-        return url
-    }
-    
-    private static func computeDetectedColor(item: LocalClipboardItem) -> NSColor? {
-        guard item.clipboardKind == .text else { return nil }
-        let text = item.preview.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        if text.hasPrefix("#") {
-            let hex = String(text.dropFirst())
-            if let color = NSColor.fromHex(hex) {
-                return color
-            }
-        }
-        
-        if let match = text.wholeMatch(of: rgbPattern) {
-            let r = CGFloat(Int(match.1) ?? 0) / 255.0
-            let g = CGFloat(Int(match.2) ?? 0) / 255.0
-            let b = CGFloat(Int(match.3) ?? 0) / 255.0
-            let a = CGFloat(Double(match.4 ?? "1.0") ?? 1.0)
-            return NSColor(red: r, green: g, blue: b, alpha: a)
-        }
-        
-        if let match = text.wholeMatch(of: hslPattern) {
-            let h = CGFloat(Int(match.1) ?? 0) / 360.0
-            let s = CGFloat(Int(match.2) ?? 0) / 100.0
-            let l = CGFloat(Int(match.3) ?? 0) / 100.0
-            let a = CGFloat(Double(match.4 ?? "1.0") ?? 1.0)
-            return hslToNSColor(h: h, s: s, l: l, a: a)
-        }
-        
-        return nil
-    }
-    
+
     var body: some View {
         rowWithLifecycle
     }
@@ -110,7 +27,7 @@ struct PopoverRowView: View {
     private var rowContent: some View {
         HStack(alignment: .top, spacing: 10) {
             // Only show image if present, use thumbnail if available
-            if item.clipboardKind == .image, let imageData = item.thumbnailData, let nsImage = NSImage(data: imageData) {
+            if item.clipboardKind == .image, let nsImage = presentation.thumbnail {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -118,15 +35,21 @@ struct PopoverRowView: View {
                     .cornerRadius(6)
                     .clipped()
                     .onHover { hovering in
-                        imagePreview = hovering
-                            ? ImageHoverPreview.decode(item.rawData)
-                                ?? ImageHoverPreview.decode(item.thumbnailData)
-                            : nil
+                        previewLoadTask?.cancel()
+                        guard hovering else {
+                            imagePreview = nil
+                            return
+                        }
+                        previewLoadTask = Task {
+                            let full = await ImageHoverPreview.load(item.rawData)
+                            guard !Task.isCancelled else { return }
+                            imagePreview = full ?? ImageHoverPreview.decode(item.thumbnailData)
+                        }
                     }
                     .popover(item: $imagePreview, arrowEdge: .leading) { preview in
                         ImageHoverPreviewView(preview: preview)
                     }
-            } else if item.kind != "image", let color = cachedDetectedColor {
+            } else if item.kind != "image", let color = presentation.color {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color(nsColor: color))
                     .frame(width: 36, height: 36)
@@ -141,10 +64,10 @@ struct PopoverRowView: View {
                     .font(.callout)
                     .lineLimit(2)
                     .foregroundColor(.primary)
-                    .help(item.clipboardKind == .text ? cachedFullText : "")
+                    .help(presentation.tooltip)
                 
                 // URL Preview
-                if let url = cachedDetectedURL {
+                if let url = presentation.url {
                     URLPreviewView(url: url)
                 }
                 
@@ -321,6 +244,10 @@ struct PopoverRowView: View {
             Button("OK", role: .cancel) { deletionErrorMessage = nil }
         } message: {
             Text(deletionErrorMessage ?? "ClipSync could not delete this item.")
+        }
+        .onDisappear {
+            previewLoadTask?.cancel()
+            previewLoadTask = nil
         }
     }
 

@@ -23,7 +23,7 @@ public final class AppLogger {
     
     private let subsystem = AppLogger.defaultSubsystem
     private let logFileURL: URL
-    private let fileHandle: FileHandle?
+    private let logFile: RotatingLogFile
     private let dateFormatter: DateFormatter
     private let queue = DispatchQueue(label: "com.clipsync.logger", qos: .utility)
     private let osLogs: [String: OSLog]
@@ -49,22 +49,7 @@ public final class AppLogger {
         
         logFileURL = logsDir.appendingPathComponent("clipsync.log")
         
-        // Create file if it doesn't exist
-        if !FileManager.default.fileExists(atPath: logFileURL.path) {
-            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
-        }
-        
-        // Rotate if > 5 MB
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path),
-           let size = attrs[.size] as? UInt64, size > 5_000_000 {
-            let backupURL = logsDir.appendingPathComponent("clipsync.log.old")
-            try? FileManager.default.removeItem(at: backupURL)
-            try? FileManager.default.moveItem(at: logFileURL, to: backupURL)
-            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
-        }
-        
-        fileHandle = FileHandle(forWritingAtPath: logFileURL.path)
-        fileHandle?.seekToEndOfFile()
+        logFile = RotatingLogFile(url: logFileURL)
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 2, repeating: 2)
@@ -81,7 +66,7 @@ public final class AppLogger {
         flushTimer?.cancel()
         queue.sync {
             flushLogFile(force: true)
-            fileHandle?.closeFile()
+            logFile.close()
         }
     }
     
@@ -136,7 +121,7 @@ public final class AppLogger {
             let timestamp = self.dateFormatter.string(from: Date())
             let line = "[\(timestamp)] [\(levelCopy)] [\(categoryCopy)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
-            self.fileHandle?.write(data)
+            self.logFile.write(data)
             self.pendingWriteCount += 1
             self.flushLogFile(force: false)
         }
@@ -145,7 +130,56 @@ public final class AppLogger {
     private func flushLogFile(force: Bool) {
         guard pendingWriteCount > 0,
               force || pendingWriteCount >= maximumBufferedLines else { return }
-        fileHandle?.synchronizeFile()
+        logFile.synchronize()
         pendingWriteCount = 0
+    }
+}
+
+/// A log file that moves itself aside when full, keeping one older file. Not thread-safe.
+nonisolated final class RotatingLogFile {
+    private let url: URL
+    private let maximumSize: Int
+    private var handle: FileHandle?
+    private var size = 0
+
+    init(url: URL, maximumSize: Int = 5_000_000) {
+        self.url = url
+        self.maximumSize = maximumSize
+        open()
+        rotateIfNeeded()
+    }
+
+    func write(_ data: Data) {
+        do {
+            try handle?.write(contentsOf: data)
+            size += data.count
+        } catch {
+            // Logging must never stop the app, for example when the disk is full.
+        }
+        rotateIfNeeded()
+    }
+
+    func synchronize() { try? handle?.synchronize() }
+
+    func close() {
+        try? handle?.close()
+        handle = nil
+    }
+
+    private func open() {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        handle = try? FileHandle(forWritingTo: url)
+        size = Int((try? handle?.seekToEnd()) ?? 0)
+    }
+
+    private func rotateIfNeeded() {
+        guard size > maximumSize else { return }
+        close()
+        let older = url.appendingPathExtension("old")
+        try? FileManager.default.removeItem(at: older)
+        try? FileManager.default.moveItem(at: url, to: older)
+        open()
     }
 }

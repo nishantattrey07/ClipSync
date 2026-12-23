@@ -83,19 +83,17 @@ struct URLPreviewView: View {
             metadata = await previewStore.metadata(for: url)
             isLoading = false
         }
-        .onDisappear {
-            previewStore.cancel(for: url)
-        }
     }
 }
 
 extension NSColor {
     static func fromHex(_ hex: String) -> NSColor? {
-        let cleanHex = hex.trimmingCharacters(in: .alphanumerics.inverted)
+        // `Character.isHexDigit` also accepts full-width digits, so ASCII is checked too.
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         var int: UInt64 = 0
-        Scanner(string: cleanHex).scanHexInt64(&int)
+        Scanner(string: hex).scanHexInt64(&int)
         let r, g, b, a: CGFloat
-        switch cleanHex.count {
+        switch hex.count {
         case 3: // RGB
             (r, g, b, a) = (CGFloat((int >> 8) * 17) / 255, CGFloat((int >> 4 & 0xF) * 17) / 255, CGFloat((int & 0xF) * 17) / 255, 1)
         case 6: // RRGGBB

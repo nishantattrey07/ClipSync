@@ -92,8 +92,7 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
         connection: NWConnection,
         context: PinnedRequestContext
     ) {
-        let path = url.path.isEmpty ? "/" : url.path
-        let request = "GET \(path) HTTP/1.1\r\nHost: \(hostname)\r\nAccept: text/html,application/xhtml+xml\r\nUser-Agent: ClipSync-Preview/1\r\nRange: bytes=0-262143\r\nConnection: close\r\n\r\n"
+        let request = Self.requestText(for: url, hostname: hostname)
         connection.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
             if let error {
                 context.finish(.failure(error))
@@ -103,11 +102,21 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
         })
     }
 
+    static func requestText(for url: URL, hostname: String) -> String {
+        // The encoded form keeps spaces and line breaks out of the request.
+        let encodedPath = url.path(percentEncoded: true)
+        let path = encodedPath.isEmpty ? "/" : encodedPath
+        return "GET \(path) HTTP/1.1\r\nHost: \(hostname)\r\nAccept: text/html,application/xhtml+xml\r\nUser-Agent: ClipSync-Preview/1\r\nRange: bytes=0-262143\r\nConnection: close\r\n\r\n"
+    }
+
     private func receive(connection: NWConnection, context: PinnedRequestContext) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, complete, error in
             guard let self else { return }
             if let data, !data.isEmpty, !context.append(data, limit: self.responseLimit) {
-                context.finish(.failure(URLPreviewError.responseTooLarge))
+                // The title is near the top, so the start of a long page is enough.
+                context.finish(Result {
+                    try Self.parse(context.data, bodyLimit: self.bodyLimit, isTruncated: true)
+                })
                 return
             }
             if let error {
@@ -124,7 +133,11 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
         }
     }
 
-    static func parse(_ data: Data, bodyLimit: Int = 262_144) throws -> URLPreviewHTTPResponse {
+    static func parse(
+        _ data: Data,
+        bodyLimit: Int = 262_144,
+        isTruncated: Bool = false
+    ) throws -> URLPreviewHTTPResponse {
         let separator = Data("\r\n\r\n".utf8)
         guard let boundary = data.range(of: separator),
               let headerText = String(data: data[..<boundary.lowerBound], encoding: .isoLatin1) else {
@@ -143,7 +156,12 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
         }
         var body = Data(data[boundary.upperBound...])
         if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
-            body = try decodeChunked(body, limit: bodyLimit)
+            body = try decodeChunked(body, limit: bodyLimit, isTruncated: isTruncated)
+        }
+        if isTruncated {
+            return URLPreviewHTTPResponse(
+                statusCode: statusCode, headers: headers, body: Data(body.prefix(bodyLimit))
+            )
         }
         if let length = headers["content-length"].flatMap(Int.init), length != body.count {
             throw URLPreviewError.invalidResponse
@@ -152,24 +170,30 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
         return URLPreviewHTTPResponse(statusCode: statusCode, headers: headers, body: body)
     }
 
-    private static func decodeChunked(_ data: Data, limit: Int) throws -> Data {
+    private static func decodeChunked(_ data: Data, limit: Int, isTruncated: Bool) throws -> Data {
         var remaining = data
         var output = Data()
         let lineBreak = Data("\r\n".utf8)
         while true {
             guard let lineRange = remaining.range(of: lineBreak),
                   let line = String(data: remaining[..<lineRange.lowerBound], encoding: .ascii),
-                  let size = Int(line.split(separator: ";", maxSplits: 1)[0], radix: 16) else {
+                  let size = line.split(separator: ";", maxSplits: 1).first
+                    .flatMap({ Int($0, radix: 16) }), size >= 0 else {
+                if isTruncated { return output }
                 throw URLPreviewError.invalidResponse
             }
             remaining.removeSubrange(..<lineRange.upperBound)
             if size == 0 { return output }
-            guard size <= remaining.count, output.count + size <= limit else {
+            guard size <= remaining.count, size <= limit - output.count else {
+                if isTruncated { return output + remaining.prefix(min(size, limit - output.count)) }
                 throw URLPreviewError.responseTooLarge
             }
             output.append(remaining.prefix(size))
             remaining.removeFirst(size)
-            guard remaining.starts(with: lineBreak) else { throw URLPreviewError.invalidResponse }
+            guard remaining.starts(with: lineBreak) else {
+                if isTruncated { return output }
+                throw URLPreviewError.invalidResponse
+            }
             remaining.removeFirst(lineBreak.count)
         }
     }
@@ -180,12 +204,18 @@ nonisolated private final class PinnedRequestContext: @unchecked Sendable {
     private let connection: NWConnection
     private var continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>?
     private var completed = false
+    /// Set when the request finished before anything was waiting for it.
+    private var earlyResult: Result<URLPreviewHTTPResponse, Error>?
     private(set) var data = Data()
 
     init(connection: NWConnection) { self.connection = connection }
 
     func install(_ continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>) {
-        lock.withLock { self.continuation = continuation }
+        let result: Result<URLPreviewHTTPResponse, Error>? = lock.withLock {
+            if earlyResult == nil { self.continuation = continuation }
+            return earlyResult
+        }
+        if let result { continuation.resume(with: result) }
     }
 
     func append(_ bytes: Data, limit: Int) -> Bool {
@@ -200,6 +230,7 @@ nonisolated private final class PinnedRequestContext: @unchecked Sendable {
         let continuation: CheckedContinuation<URLPreviewHTTPResponse, Error>? = lock.withLock {
             guard !completed else { return nil }
             completed = true
+            if self.continuation == nil { earlyResult = result }
             defer { self.continuation = nil }
             return self.continuation
         }
@@ -269,13 +300,21 @@ public final class URLPreviewStore: ObservableObject {
 
         let resolver = self.resolver
         let transport = self.transport
-        let task = Task { await Self.fetchMetadata(for: requestURL, resolver: resolver, transport: transport) }
+        // Several rows can wait for one request, so a row that scrolls away does not cancel it.
+        let task = Task { [weak self] in
+            let metadata = await Self.fetchMetadata(
+                for: requestURL,
+                resolver: resolver,
+                transport: transport
+            )
+            // A cancelled request was already removed, and a newer one may have its place.
+            guard !Task.isCancelled, let self, isEnabled else { return fallback }
+            inFlight[key] = nil
+            insert(metadata, forKey: key, now: now)
+            return metadata
+        }
         inFlight[key] = task
-        let metadata = await task.value
-        inFlight[key] = nil
-        guard !Task.isCancelled, isEnabled else { return fallback }
-        insert(metadata, forKey: key, now: now)
-        return metadata
+        return await task.value
     }
 
     public func cancel(for url: URL) {
@@ -362,7 +401,9 @@ public final class URLPreviewStore: ObservableObject {
     }
 
     private static func htmlTitle(from data: Data) -> String? {
-        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+        // A page cut at the size limit can end inside a character of up to four bytes.
+        let utf8 = (0...3).lazy.compactMap { String(data: data.dropLast($0), encoding: .utf8) }.first
+        guard let html = utf8 ?? String(data: data, encoding: .isoLatin1),
               let range = html.range(
                 of: #"<title[^>]*>([\s\S]*?)</title>"#,
                 options: [.regularExpression, .caseInsensitive]
@@ -397,19 +438,31 @@ public final class URLPreviewStore: ObservableObject {
     }
 
     static func isSensitive(url: URL) -> Bool {
-        let sensitiveTerms = [
-            "access_token", "auth", "code", "invite", "key", "magic", "otp", "password",
-            "reset", "secret", "session", "sig", "signature", "token", "verify"
-        ]
-        let path = url.path.lowercased()
-        if sensitiveTerms.contains(where: { path.contains($0) }) { return true }
+        if containsSensitiveTerm(url.path) { return true }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return true
         }
-        return components.queryItems?.contains(where: { item in
-            let name = item.name.lowercased()
-            return sensitiveTerms.contains(where: { name.contains($0) })
-        }) == true
+        return components.queryItems?.contains { containsSensitiveTerm($0.name) } == true
+    }
+
+    /// Long terms count anywhere. Short ones only as whole words, so `/keyboards` is fine.
+    private static func containsSensitiveTerm(_ text: String) -> Bool {
+        let anywhere = [
+            "password", "passwd", "passcode", "token", "secret", "signature", "session", "oauth",
+            "authkey", "authcode", "apikey", "accesskey", "magiclink", "verification", "invitation",
+            "credential"
+        ]
+        let words: Set<String> = [
+            "auth", "code", "invite", "key", "magic", "otp", "reset", "sig", "verify"
+        ]
+        let lowercased = text.lowercased()
+        if anywhere.contains(where: lowercased.contains) { return true }
+
+        // Split `resetCode` and `reset_code` alike.
+        let separated = text.replacing(/([a-z0-9])([A-Z])/) { "\($0.1) \($0.2)" }.lowercased()
+        return separated.split { !$0.isLetter && !$0.isNumber }.contains { word in
+            words.contains(String(word)) || (word.hasSuffix("s") && words.contains(String(word.dropLast())))
+        }
     }
 
     nonisolated static func isPublicPreviewHost(_ host: String) -> Bool {

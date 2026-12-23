@@ -49,7 +49,7 @@ public final class SyncEngine: ObservableObject {
     var outboundDrainTask: Task<Void, Never>?
     var outboundRetryTask: Task<Void, Never>?
     var currentOutboundItemId: UUID?
-    var debounceTask: Task<Void, Never>?
+    private var captureTask: Task<Void, Never>?
     var inboundRetryTask: Task<Void, Never>?
     var inboundWorkTask: Task<Void, Never>?
     var catchUpTask: Task<Void, Never>?
@@ -108,7 +108,7 @@ public final class SyncEngine: ObservableObject {
     public func startLocalMonitoring() {
         AppLogger.shared.info("startLocalMonitoring called", category: .clipboard)
         recoverInterruptedUploads()
-        clipboardMonitor.startMonitoring(interval: 1.0)
+        clipboardMonitor.startMonitoring(interval: 0.25)
     }
     
     public func startRemoteSync() {
@@ -171,17 +171,12 @@ public final class SyncEngine: ObservableObject {
         realtimeManager.unsubscribe()
     }
     
+    /// Saves copies one at a time, in the order they were made.
     func handleClipboardChange(_ content: ClipboardContent) {
-        AppLogger.shared.debug("handleClipboardChange called", category: .clipboard)
-        debounceTask?.cancel()
-        debounceTask = Task {
-            try? await clock.sleep(0.3)
-            guard !Task.isCancelled else { 
-                AppLogger.shared.debug("debounceTask cancelled", category: .clipboard)
-                return 
-            }
-            
-            AppLogger.shared.debug("Proceeding to processOutbound", category: .clipboard)
+        if case .unsupported = content { return }
+        let previous = captureTask
+        captureTask = Task {
+            await previous?.value
             await processOutbound(content)
         }
     }

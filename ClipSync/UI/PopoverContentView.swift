@@ -34,6 +34,18 @@ struct ImageHoverPreview: Identifiable {
         }
         return ImageHoverPreview(image: image)
     }
+
+    /// Decodes a reduced copy in the background, so a large image cannot stall the list.
+    static func load(_ data: Data?) async -> ImageHoverPreview? {
+        guard let data else { return nil }
+        let image = await Task.detached(priority: .userInitiated) {
+            ContentProcessor.downsampledImage(from: data, maximumPixelSize: 960)
+        }.value
+        guard let image else { return nil }
+        return ImageHoverPreview(
+            image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        )
+    }
 }
 
 struct ImageHoverPreviewView: View {
@@ -210,9 +222,10 @@ public struct PopoverContentView: View {
     
     private func filteredItems(_ items: [LocalClipboardItem]) -> [LocalClipboardItem] {
         guard !searchText.isEmpty else { return items }
-        let query = searchText.lowercased()
         return items.filter { item in
-            item.preview.lowercased().contains(query)
+            ClipboardSearch.matches(searchText, preview: item.preview) {
+                item.clipboardKind == .text ? item.rawData : nil
+            }
         }
     }
 

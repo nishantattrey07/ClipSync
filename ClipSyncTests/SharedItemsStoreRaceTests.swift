@@ -240,7 +240,8 @@ final class SharedItemsStoreRaceTests: XCTestCase {
     }
 }
 
-private actor PagingClipboardRepository: ClipboardRepositoryProtocol {
+@MainActor
+private final class PagingClipboardRepository: ClipboardRepositoryProtocol {
     private let records: [ClipboardItemRecord]
     private(set) var requestedBoundaries: [Int64?] = []
 
@@ -295,7 +296,8 @@ private final class DelayedClipboardRepository: ClipboardRepositoryProtocol {
     }
 }
 
-private actor ControlledClipboardRepository: ClipboardRepositoryProtocol {
+@MainActor
+private final class ControlledClipboardRepository: ClipboardRepositoryProtocol {
     struct Request {
         let beforeTimestampMicroseconds: Int64?
         let beforeId: UUID?

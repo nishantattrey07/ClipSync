@@ -14,9 +14,11 @@ public final class ClipboardMonitor: ObservableObject {
     private var processingTask: Task<Void, Never>?
     public var onClipboardChanged: ((ClipboardContent) -> Void)?
     
-    private let pasteboard = NSPasteboard.general
+    private let pasteboard: NSPasteboard
     
-    public init() {}
+    public init(pasteboard: NSPasteboard? = nil) {
+        self.pasteboard = pasteboard ?? BuildIsolation.pasteboard
+    }
     
     public func startMonitoring(interval: TimeInterval = 1.0) {
         guard monitorTask == nil else { return } // Idempotent start

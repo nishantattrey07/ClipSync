@@ -21,6 +21,9 @@ public final class SupabaseManager {
         }
         let options = SupabaseClientOptions(
             auth: SupabaseClientOptions.AuthOptions(
+                // ClipSync is accountless, so there is never a session to keep. The SDK's
+                // default storage would query the Keychain on every Realtime heartbeat.
+                storage: InMemoryAuthStorage(),
                 emitLocalSessionAsInitialSession: true
             )
         )
@@ -151,6 +154,25 @@ public final class SupabaseManager {
             || description.contains("could not find the function")
             || description.contains("function public.get_clipboard")
             || description.contains("schema cache")
+    }
+}
+
+private final class InMemoryAuthStorage: AuthLocalStorage, @unchecked Sendable {
+    nonisolated private let lock = NSLock()
+    nonisolated(unsafe) private var values: [String: Data] = [:]
+
+    nonisolated init() {}
+
+    nonisolated func store(key: String, value: Data) throws {
+        lock.withLock { values[key] = value }
+    }
+
+    nonisolated func retrieve(key: String) throws -> Data? {
+        lock.withLock { values[key] }
+    }
+
+    nonisolated func remove(key: String) throws {
+        lock.withLock { values[key] = nil }
     }
 }
 

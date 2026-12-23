@@ -170,6 +170,7 @@ class AppDependencies {
     }
 
     init() {
+        BuildIsolation.verify()
         appState = AppState.shared
         syncEngine = SyncEngine()
 

@@ -27,7 +27,13 @@ struct PersistenceStoreManager {
                     bundleIdentifier,
                     isDirectory: true
                 ),
-                legacyStoreURL: applicationSupport.appendingPathComponent("default.store")
+                // `default.store` is shared by every app that used SwiftData's default
+                // location, so a development build must never relocate it.
+                legacyStoreURL: BuildIsolation.isDevelopmentBuild
+                    ? applicationSupport
+                        .appendingPathComponent(bundleIdentifier, isDirectory: true)
+                        .appendingPathComponent("no-legacy.store")
+                    : applicationSupport.appendingPathComponent("default.store")
             )
         }
 

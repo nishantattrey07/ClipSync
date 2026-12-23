@@ -42,7 +42,8 @@ public final class AppLogger {
         
         // Create log directory
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/ClipSync", isDirectory: true)
+            .appendingPathComponent("Library/Logs", isDirectory: true)
+            .appendingPathComponent(BuildIsolation.logDirectoryName, isDirectory: true)
         
         try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
         

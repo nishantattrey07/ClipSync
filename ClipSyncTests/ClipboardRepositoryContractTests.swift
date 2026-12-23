@@ -109,7 +109,8 @@ final class ClipboardRepositoryContractTests: XCTestCase {
     }
 }
 
-private actor CatchUpRepositoryStub: CatchUpRepositoryProtocol {
+@MainActor
+private final class CatchUpRepositoryStub: CatchUpRepositoryProtocol {
     var records: [ClipboardItemRecord]
     var requestedChannelId: String?
     var requestedLimit: Int?

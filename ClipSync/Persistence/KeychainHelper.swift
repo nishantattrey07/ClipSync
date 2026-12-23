@@ -24,6 +24,16 @@ public final class KeychainHelper {
         try saveData(key: key, data: data)
     }
 
+#if CLIPSYNC_DEV
+    // Development builds never touch the Keychain: values live only in this process.
+    private var memory: [String: Data] = [:]
+
+    private func saveData(key: String, data: Data) throws { memory[key] = data }
+
+    private func loadData(key: String) throws -> Data? { memory[key] }
+
+    private func delete(key: String) throws { memory[key] = nil }
+#else
     private func saveData(key: String, data: Data) throws {
         let query = namespacedQuery(key: key)
 
@@ -61,6 +71,8 @@ public final class KeychainHelper {
         ]
     }
     
+#endif
+
     private func load(key: String) throws -> String? {
         guard let data = try loadData(key: key) else { return nil }
         guard let value = String(data: data, encoding: .utf8) else {
@@ -69,6 +81,7 @@ public final class KeychainHelper {
         return value
     }
 
+#if !CLIPSYNC_DEV
     private func loadData(key: String) throws -> Data? {
         if let namespaced = try copyData(query: namespacedQuery(key: key)) {
             return namespaced
@@ -86,6 +99,8 @@ public final class KeychainHelper {
         )
     }
 
+#endif
+
     @discardableResult
     static func migrateLegacyData(
         _ data: Data,
@@ -98,6 +113,7 @@ public final class KeychainHelper {
         return data
     }
 
+#if !CLIPSYNC_DEV
     private func copyLegacyData(key: String) throws -> (data: Data, persistentReference: Data)? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -145,6 +161,8 @@ public final class KeychainHelper {
         }
     }
     
+#endif
+
     public struct AppCredentials: Codable, Equatable {
         public var supabaseURL: String?
         public var publishableKey: String?

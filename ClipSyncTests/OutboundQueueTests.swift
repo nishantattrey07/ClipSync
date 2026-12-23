@@ -613,7 +613,8 @@ final class OutboundQueueTests: XCTestCase {
     }
 }
 
-private actor FlakyOutboundRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+@MainActor
+private final class FlakyOutboundRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
     private var shouldFail = true
     private(set) var attemptedCiphertexts: [String] = []
     private(set) var insertedIdentity: (deviceId: UUID, deviceSecret: String)?
@@ -659,7 +660,8 @@ private actor FlakyOutboundRepository: OutboundClipboardRepositoryProtocol, Clip
     }
 }
 
-private actor InboundImageRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+@MainActor
+private final class InboundImageRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
     let encryptedImage: Data
 
     init(encryptedImage: Data) {
@@ -692,7 +694,8 @@ private actor InboundImageRepository: OutboundClipboardRepositoryProtocol, Clipb
     func downloadImage(path: String) async throws -> Data { encryptedImage }
 }
 
-private actor LostResponseOutboundRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+@MainActor
+private final class LostResponseOutboundRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
     private struct InsertRequest: Equatable {
         let id: UUID
         let channelId: String
@@ -769,7 +772,8 @@ private actor LostResponseOutboundRepository: OutboundClipboardRepositoryProtoco
     }
 }
 
-private actor InterruptedImageRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+@MainActor
+private final class InterruptedImageRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
     private var objects: [UUID: Data] = [:]
     private var rows: Set<UUID> = []
     private var uploadAttemptCount = 0
@@ -824,7 +828,8 @@ private actor InterruptedImageRepository: OutboundClipboardRepositoryProtocol, C
     func downloadImage(path: String) async throws -> Data { Data() }
 }
 
-private actor TerminalFailureRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
+@MainActor
+private final class TerminalFailureRepository: OutboundClipboardRepositoryProtocol, ClipboardRepositoryProtocol {
     private var shouldReject = true
     private var attemptCount = 0
     private var rows: Set<UUID> = []

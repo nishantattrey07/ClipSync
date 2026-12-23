@@ -5,7 +5,7 @@ import Combine
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
-    var popover: NSPopover!
+    private var popoverController: PopoverController!
     var settingsWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
     private var autoRestoreTask: Task<Void, Never>?
@@ -23,16 +23,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Create the popover
-        let popover = NSPopover()
-        popover.contentSize = NSSize(width: 320, height: 500)
-        popover.behavior = .transient
-        self.popover = popover
+        popoverController = PopoverController(contentSize: NSSize(width: 320, height: 500)) { [weak self] in
+            self?.statusItem?.button
+        }
         
         self.modelContainer = AppDependencies.shared.modelContainer
         self.setPopoverContent(syncEngine: AppDependencies.shared.syncEngine, appState: AppDependencies.shared.appState)
         
         NotificationCenter.default.addObserver(forName: .closePopover, object: nil, queue: .main) { [weak self] _ in
-            self?.popover?.performClose(nil)
+            MainActor.assumeIsolated { self?.popoverController.close(reason: .request) }
         }
         
         if AppDependencies.shared.isPersistentStoreAvailable {
@@ -103,7 +102,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .environmentObject(appState)
             .modelContainer(container)
         
-        popover.contentViewController = NSHostingController(rootView: contentView)
+        popoverController.popover.contentViewController = NSHostingController(rootView: contentView)
     }
     
     @objc func togglePopover(_ sender: AnyObject?) {
@@ -111,32 +110,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         if event.type == .rightMouseUp {
             // Right click: Show context menu
+            popoverController.close(reason: .request)
             showContextMenu()
         } else {
             // Left click: Toggle popover
-            if popover.isShown {
-                closePopover(sender)
-            } else {
-                showPopover(sender)
-            }
+            popoverController.handleIconClick(clickCount: event.clickCount)
         }
     }
-    
-    func showPopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
 
-        // A menu-bar app can still be inactive when its status item receives the
-        // click. Activate before SwiftUI performs the popover's first render, then
-        // make the popover key so controls never start in the disabled appearance.
-        activateApp()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: NSRectEdge.minY)
-        popover.contentViewController?.view.window?.makeKey()
-    }
-    
-    func closePopover(_ sender: AnyObject?) {
-        popover.performClose(sender)
-    }
-    
     func showContextMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "ClipSync Settings…", action: #selector(openSettings), keyEquivalent: ","))
@@ -182,7 +163,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activateApp()
         
         // Also close popover if it's open
-        popover.performClose(nil)
+        popoverController.close(reason: .request)
     }
     
     @MainActor

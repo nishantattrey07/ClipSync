@@ -306,10 +306,59 @@ public struct PopoverContentView: View {
 
     @ViewBuilder
     private var sharedTabContent: some View {
-        if showsSharedList {
+        let saved = localItems.filter { !$0.isFromThisDevice }
+        if Self.showsSavedReceivedItems(
+            state: appState.state,
+            hasCloudItems: !sharedStore.items.isEmpty,
+            cloudFailed: sharedStore.errorMessage != nil,
+            hasSavedItems: !saved.isEmpty
+        ) {
+            savedReceivedList(saved)
+        } else if showsSharedList {
             sharedList
         } else {
             sharedPlaceholder
+        }
+    }
+
+    /// After starting offline there is no cloud list yet, but received items are saved on this Mac.
+    static func showsSavedReceivedItems(
+        state: AppState.State,
+        hasCloudItems: Bool,
+        cloudFailed: Bool,
+        hasSavedItems: Bool
+    ) -> Bool {
+        guard hasSavedItems, !hasCloudItems else { return false }
+        switch state {
+        case .configured: return cloudFailed
+        case .connecting, .error: return true
+        case .unconfigured: return false
+        }
+    }
+
+    private func savedReceivedList(_ items: [LocalClipboardItem]) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "wifi.exclamationmark")
+                    .foregroundColor(.orange)
+                    .accessibilityHidden(true)
+                Text("The cloud list is not available. Showing received items saved on this Mac.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                Spacer()
+                Button("Retry", action: retryConnection)
+                    .controlSize(.mini)
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.1))
+            .cornerRadius(6)
+            localList(
+                items: filteredItems(items),
+                emptyIcon: "magnifyingglass",
+                emptyTitle: "No matches",
+                emptySubtitle: "No saved item matches your search."
+            )
         }
     }
 

@@ -216,7 +216,8 @@ public final class SharedItemsStore: ObservableObject {
         if item.thumbnailData == nil, let rawData = item.rawData {
             item.thumbnailData = await ContentProcessor.generateThumbnailAsync(from: rawData)
         }
-        merge(item)
+        // The list may belong to another channel by now, or to none.
+        if self.keys?.channelId == keys.channelId { merge(item) }
         return item
     }
 

@@ -154,20 +154,7 @@ extension SyncEngine {
         guard let derivedKeys = appState.derivedKeys else { return }
         do {
             try inboundJournal.retryNow(id: id)
-            Task {
-                await drainRealtimeJournal(
-                    channelId: derivedKeys.channelId,
-                    derivedKeys: derivedKeys
-                )
-                do {
-                    try await catchUpAndStoreMissedItems(
-                        channelId: derivedKeys.channelId,
-                        derivedKeys: derivedKeys
-                    )
-                } catch {
-                    syncStatus = .error(error.localizedDescription)
-                }
-            }
+            startInboundWork(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
         } catch {
             syncStatus = .error(error.localizedDescription)
         }
@@ -177,16 +164,7 @@ extension SyncEngine {
         guard let derivedKeys = appState.derivedKeys else { return }
         do {
             try inboundJournal.acknowledgePermanentFailure(id: id, now: clock.now())
-            Task {
-                do {
-                    try await catchUpAndStoreMissedItems(
-                        channelId: derivedKeys.channelId,
-                        derivedKeys: derivedKeys
-                    )
-                } catch {
-                    syncStatus = .error(error.localizedDescription)
-                }
-            }
+            startInboundWork(channelId: derivedKeys.channelId, derivedKeys: derivedKeys)
         } catch {
             syncStatus = .error(error.localizedDescription)
         }
@@ -281,7 +259,9 @@ extension SyncEngine {
 
     func scheduleInboundRetry(channelId: String, derivedKeys: DerivedKeys) {
         inboundRetryTask?.cancel()
-        guard let nextRetry = inboundJournal.pending(channelId: channelId)
+        // Work that outlived a disconnect must not start retrying on the old channel.
+        guard appState.derivedKeys?.channelId == channelId,
+              let nextRetry = inboundJournal.pending(channelId: channelId)
             .filter({ $0.failureKind == .retryable })
             .compactMap(\.nextRetryAt)
             .min() else {
@@ -295,19 +275,30 @@ extension SyncEngine {
             guard !Task.isCancelled else { return }
             // Scheduling the next retry cancels `inboundRetryTask`, so the work must not run in it.
             self.inboundRetryTask = nil
-            self.startInboundRetryWork(channelId: channelId, derivedKeys: derivedKeys)
+            self.startInboundWork(channelId: channelId, derivedKeys: derivedKeys)
         }
     }
 
-    private func startInboundRetryWork(channelId: String, derivedKeys: DerivedKeys) {
+    /// Handles saved items and then catches up. Runs one at a time and ends when sync stops.
+    private func startInboundWork(channelId: String, derivedKeys: DerivedKeys) {
         let previous = inboundWorkTask
         inboundWorkTask = Task { [weak self] in
-            await previous?.value
+            // Cancelling the newest work must also reach the work it is waiting for.
+            await withTaskCancellationHandler {
+                await previous?.value
+            } onCancel: {
+                previous?.cancel()
+            }
             guard let self, !Task.isCancelled else { return }
             await drainRealtimeJournal(channelId: channelId, derivedKeys: derivedKeys)
-            // Failures are recorded and rescheduled where they happen.
-            try? await catchUpAndStoreMissedItems(channelId: channelId, derivedKeys: derivedKeys)
+            do {
+                try await catchUpAndStoreMissedItems(channelId: channelId, derivedKeys: derivedKeys)
+            } catch is InboundSyncError {
+                // This item has its own retry time or waits for the user.
+            } catch {
+                // Nothing is scheduled when a whole page could not be fetched.
+                if !Task.isCancelled { startCatchUp() }
+            }
         }
     }
-    
 }

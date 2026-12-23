@@ -656,6 +656,59 @@ final class OutboundQueueTests: XCTestCase {
         XCTAssertFalse(wasCancelled.contains(true))
     }
 
+    func testInboundWorkThatOutlivesADisconnectDoesNotScheduleRetries() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("late-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = InboundItemJournal(fileURL: directory.appendingPathComponent("journal.json"))
+        let keys = testKeys()
+        let record = ClipboardItemRecord(
+            id: UUID(), channelId: keys.channelId, deviceId: UUID(), kind: "text",
+            ciphertext: "AA==", createdAt: fixedNow
+        )
+        try journal.enqueue([record])
+        try journal.markFailed(id: record.id, error: URLError(.timedOut), kind: .retryable, now: fixedNow)
+
+        let appState = FakeAppState(derivedKeys: keys)
+        let engine = makeEngine(appState: appState, inboundJournal: journal)
+        engine.scheduleInboundRetry(channelId: keys.channelId, derivedKeys: keys)
+        XCTAssertNotNil(engine.inboundRetryTask)
+        engine.stop()
+        appState.derivedKeys = nil
+        engine.scheduleInboundRetry(channelId: keys.channelId, derivedKeys: keys)
+        XCTAssertNil(engine.inboundRetryTask)
+    }
+
+    func testCatchUpContinuesWhenAPageFailsAfterAManualRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("page-failure-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = InboundItemJournal(fileURL: directory.appendingPathComponent("journal.json"))
+        let keys = testKeys()
+        let record = ClipboardItemRecord(
+            id: UUID(), channelId: keys.channelId, deviceId: UUID(), kind: "text",
+            ciphertext: try Encryption.encrypt(Data("hello".utf8), using: keys.encryptionKey)
+                .base64EncodedString(),
+            createdAt: fixedNow
+        )
+        let catchUp = FlakyCatchUpManager()
+        let engine = makeEngine(
+            catchUpManager: catchUp, appState: FakeAppState(derivedKeys: keys), inboundJournal: journal
+        )
+        engine.onLocalItemCopied = { item, _ in item.id }
+        engine.startRemoteSync()
+        await waitUntil { catchUp.calls >= 1 }
+        try journal.enqueue([record])
+        try journal.markFailed(id: record.id, error: URLError(.timedOut), kind: .retryable, now: fixedNow)
+
+        let before = catchUp.calls
+        catchUp.failures = 1
+        engine.retryInboundItem(id: record.id)
+        await waitUntil { catchUp.calls >= before + 2 }
+        XCTAssertNil(journal.entry(id: record.id))
+        engine.stop()
+    }
+
     func testQuickCopiesAreAllSavedInOrder() async throws {
         let engine = makeEngine()
         var saved: [String] = []
@@ -1085,6 +1138,7 @@ private final class FakeClipboardMonitor: ClipboardMonitoring {
     var onClipboardChanged: ((ClipboardContent) -> Void)?
     func startMonitoring(interval: TimeInterval) {}
     func writeToClipboard(_ content: ClipboardContent) {}
+    func writeSecretToClipboard(_ text: String) {}
 }
 
 @MainActor
@@ -1105,6 +1159,20 @@ private final class FakeRealtimeManager: RealtimeManaging {
 private final class FakeCatchUpManager: CatchUpManaging {
     let pageSize = 50
     func nextPage(channelId: String, after cursor: SyncCursor?) async throws -> [ClipboardItemRecord] { [] }
+}
+
+@MainActor
+private final class FlakyCatchUpManager: CatchUpManaging {
+    let pageSize = 50
+    var failures = 0
+    private(set) var calls = 0
+
+    func nextPage(channelId: String, after cursor: SyncCursor?) async throws -> [ClipboardItemRecord] {
+        calls += 1
+        guard failures > 0 else { return [] }
+        failures -= 1
+        throw URLError(.timedOut)
+    }
 }
 
 @MainActor

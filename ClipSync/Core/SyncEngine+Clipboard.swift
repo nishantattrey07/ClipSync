@@ -15,8 +15,13 @@ extension SyncEngine {
         notificationCenter.post(name: .closePopover, object: nil)
     }
 
-    public func copySensitiveTextToClipboard(_ text: String) {
+    /// Copies text that ClipSync itself does not record.
+    public func copyTextToClipboard(_ text: String) {
         clipboardMonitor.writeToClipboard(.text(text, rtfData: nil))
+    }
+
+    public func copySensitiveTextToClipboard(_ text: String) {
+        clipboardMonitor.writeSecretToClipboard(text)
     }
     
     

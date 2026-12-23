@@ -27,6 +27,8 @@ final class PopoverController: NSObject, NSPopoverDelegate {
 
     private let statusButton: () -> NSStatusBarButton?
     private var openedAt: TimeInterval = 0
+    /// When the current opening or closing began, to notice one that macOS never reported as done.
+    private var transitionStartedAt: TimeInterval = 0
     private var reopensAfterClosing = false
     private var lastOutsideClick: (location: NSPoint, time: TimeInterval)?
     private var eventMonitors: [Any] = []
@@ -83,6 +85,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     // MARK: - Actions
 
     func handleIconClick(clickCount: Int) {
+        settleStalledTransition()
         let action = Self.clickAction(
             state: state,
             isWindowVisible: popoverWindow?.isVisible ?? false,
@@ -126,10 +129,33 @@ final class PopoverController: NSObject, NSPopoverDelegate {
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popoverWindow?.makeKey()
+        transitionStartedAt = ProcessInfo.processInfo.systemUptime
         if !popover.isShown, popoverWindow == nil {
             AppLogger.shared.error("Popover did not open", category: .ui)
             finishClosing()
         }
+    }
+
+    /// The state an unfinished transition should be treated as, or `nil` while it may still finish.
+    static func settledState(
+        _ state: State,
+        isShown: Bool,
+        secondsInTransition: TimeInterval
+    ) -> State? {
+        guard state == .opening || state == .closing, secondsInTransition > 2 else { return nil }
+        return isShown ? .open : .closed
+    }
+
+    /// Without this, one missed callback would make the icon ignore every later click.
+    private func settleStalledTransition() {
+        let elapsed = ProcessInfo.processInfo.systemUptime - transitionStartedAt
+        guard let settled = Self.settledState(
+            state, isShown: popover.isShown, secondsInTransition: elapsed
+        ) else { return }
+        AppLogger.shared.warning(
+            "Popover was stuck in \(state.rawValue); continuing as \(settled.rawValue)", category: .ui
+        )
+        if settled == .closed { finishClosing() } else { state = settled }
     }
 
     private var popoverWindow: NSWindow? {
@@ -149,6 +175,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
 
     func popoverWillClose(_ notification: Notification) {
         state = .closing
+        transitionStartedAt = ProcessInfo.processInfo.systemUptime
     }
 
     func popoverDidClose(_ notification: Notification) {

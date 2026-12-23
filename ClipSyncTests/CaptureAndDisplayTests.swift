@@ -46,6 +46,7 @@ final class CaptureAndDisplayTests: XCTestCase {
         XCTAssertEqual(result("A\tB\n1\t2", rtf: true), "text")
         XCTAssertEqual(result("one word", rtf: true), "text")
         XCTAssertEqual(result("https://example.com/cat.jpg", rtf: true), "image/jpeg")
+        XCTAssertEqual(result("Total:5", rtf: true), "text")
         XCTAssertEqual(result("caption", rtf: false), "image/jpeg")
         XCTAssertEqual(result(" \u{FFFC}\n", rtf: true), "image/jpeg")
         XCTAssertEqual(result(nil, rtf: false), "image/jpeg")
@@ -130,6 +131,70 @@ final class CaptureAndDisplayTests: XCTestCase {
         XCTAssertEqual(captured.count, 4, "ClipSync's own writes are not captured")
     }
 
+    func testCopiedSecretsAreMarkedPrivate() {
+        let pasteboard = NSPasteboard(name: .init("clipsync-tests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        ClipboardMonitor(pasteboard: pasteboard).writeSecretToClipboard("made-up secret")
+        XCTAssertEqual(pasteboard.string(forType: .string), "made-up secret")
+        XCTAssertTrue(ContentProcessor.isConcealed(pasteboard.types ?? []))
+    }
+
+    // MARK: Offline
+
+    func testReceivedItemsStayVisibleAfterStartingOffline() {
+        func shows(_ state: AppState.State, cloud: Bool = false, failed: Bool = true, saved: Bool = true) -> Bool {
+            PopoverContentView.showsSavedReceivedItems(
+                state: state, hasCloudItems: cloud, cloudFailed: failed, hasSavedItems: saved
+            )
+        }
+        XCTAssertTrue(shows(.configured))
+        XCTAssertTrue(shows(.connecting, failed: false))
+        XCTAssertTrue(shows(.error("offline")))
+        XCTAssertFalse(shows(.configured, cloud: true), "The cloud list is used when it is loaded")
+        XCTAssertFalse(shows(.configured, failed: false), "The list is still loading, or really empty")
+        XCTAssertFalse(shows(.configured, saved: false))
+        XCTAssertFalse(shows(.unconfigured))
+    }
+
+    // MARK: Setup
+
+    func testFailedSetupChangesNothing() async throws {
+        try XCTSkipUnless(
+            Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true,
+            "Only development builds keep credentials in memory; others would use the Keychain"
+        )
+        let appState = AppState.shared
+        try KeychainHelper.shared.batchUpdate {
+            $0.supabaseURL = "https://old.example"
+            $0.publishableKey = "old key"
+            $0.clipboardSecret = "old secret"
+        }
+        defer {
+            try? KeychainHelper.shared.batchUpdate {
+                $0.supabaseURL = nil
+                $0.publishableKey = nil
+                $0.clipboardSecret = nil
+            }
+        }
+        let state = appState.state
+        do {
+            try await appState.configure(
+                url: "http://127.0.0.1:1", key: "new key",
+                secret: "correct-horse-battery-staple-Quartz-7319", deviceName: "Test"
+            )
+            XCTFail("Nothing listens on this port")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("validation"), error.localizedDescription)
+        }
+        let credentials = try KeychainHelper.shared.readCredentials()
+        XCTAssertEqual(credentials.supabaseURL, "https://old.example")
+        XCTAssertEqual(credentials.publishableKey, "old key")
+        XCTAssertEqual(credentials.clipboardSecret, "old secret")
+        XCTAssertEqual(appState.state, state)
+        XCTAssertNil(SupabaseManager.shared.connection)
+        XCTAssertNil(appState.derivedKeys)
+    }
+
     // MARK: Colours and links
 
     func testSwatchesNeedARealHexColour() {
@@ -159,7 +224,7 @@ final class CaptureAndDisplayTests: XCTestCase {
             let url = try XCTUnwrap(URL(string: "https://example.com/\(link)"))
             XCTAssertFalse(URLPreviewStore.isSensitive(url: url), link)
         }
-        for link in ["reset/abc", "invites/abc", "a?resetCode=1", "a?api_key=1", "a?apikey=1", "my-password", "a?accessToken=1"] {
+        for link in ["reset/abc", "invites/abc", "a?resetCode=1", "a?api_key=1", "a?apikey=1", "my-password", "a?accessToken=1", "verifyemail/abc", "authorize/abc"] {
             let url = try XCTUnwrap(URL(string: "https://example.com/\(link)"))
             XCTAssertTrue(URLPreviewStore.isSensitive(url: url), link)
         }

@@ -5,6 +5,8 @@ protocol ClipboardMonitoring: AnyObject {
     var onClipboardChanged: ((ClipboardContent) -> Void)? { get set }
     func startMonitoring(interval: TimeInterval)
     func writeToClipboard(_ content: ClipboardContent)
+    /// Writes text that no clipboard history should record.
+    func writeSecretToClipboard(_ text: String)
 }
 
 extension ClipboardMonitor: ClipboardMonitoring {}

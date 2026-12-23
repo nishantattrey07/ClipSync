@@ -123,7 +123,12 @@ nonisolated final class PinnedURLPreviewTransport: URLPreviewTransporting, @unch
                 context.finish(.failure(error))
             } else if complete {
                 do {
-                    context.finish(.success(try Self.parse(context.data, bodyLimit: self.bodyLimit)))
+                    // A complete page can still be longer than the part that is used.
+                    context.finish(.success(try Self.parse(
+                        context.data,
+                        bodyLimit: self.bodyLimit,
+                        isTruncated: context.data.count > self.bodyLimit
+                    )))
                 } catch {
                     context.finish(.failure(error))
                 }
@@ -450,10 +455,10 @@ public final class URLPreviewStore: ObservableObject {
         let anywhere = [
             "password", "passwd", "passcode", "token", "secret", "signature", "session", "oauth",
             "authkey", "authcode", "apikey", "accesskey", "magiclink", "verification", "invitation",
-            "credential"
+            "credential", "authori", "authenticat", "verify"
         ]
         let words: Set<String> = [
-            "auth", "code", "invite", "key", "magic", "otp", "reset", "sig", "verify"
+            "auth", "code", "invite", "key", "magic", "otp", "reset", "sig"
         ]
         let lowercased = text.lowercased()
         if anywhere.contains(where: lowercased.contains) { return true }

@@ -445,18 +445,16 @@ final class DeviceIdentityAndSharedTests: XCTestCase {
         XCTAssertEqual(machine.reconnectAttempt, 0)
     }
 
-    func testRealtimeLifecycleActionRequiredStopsRetriesUntilExplicitStart() {
+    func testRealtimeLifecycleActionRequiredKeepsWantingAConnection() {
         var machine = RealtimeLifecycleMachine()
         _ = machine.start()
         XCTAssertEqual(
             machine.requireAction("Permission denied"),
             .actionRequired("Permission denied")
         )
-        XCTAssertFalse(machine.wantsConnection)
-        XCTAssertNil(machine.beginReconnect())
+        XCTAssertTrue(machine.wantsConnection)
 
         XCTAssertEqual(machine.start(), .connecting)
-        XCTAssertTrue(machine.wantsConnection)
         XCTAssertEqual(machine.stop(), .idle)
         XCTAssertNil(machine.beginReconnect())
     }

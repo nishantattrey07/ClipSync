@@ -50,7 +50,7 @@ struct RealtimeLifecycleMachine {
     }
 
     mutating func requireAction(_ message: String) -> RealtimeConnectionState {
-        wantsConnection = false
+        reconnectAttempt += 1
         state = .actionRequired(message)
         return state
     }
@@ -71,6 +71,7 @@ struct RealtimeLifecycleMachine {
 public final class RealtimeManager: ObservableObject {
     /// A connection that lasted this long counts as healthy and resets the backoff.
     private static let stableConnectionSeconds: TimeInterval = 30
+    private static let actionRequiredRetrySeconds: TimeInterval = 60
 
     @Published public private(set) var connectionState: RealtimeConnectionState = .idle
 
@@ -210,22 +211,28 @@ public final class RealtimeManager: ObservableObject {
 
     private func scheduleReconnect() {
         guard let channelId, let plan = lifecycle.beginReconnect() else { return }
-        cancelReconnect()
         setConnectionState(lifecycle.state)
         AppLogger.shared.warning(
             "Realtime disconnected, reconnecting in \(Int(plan.delay))s (attempt \(plan.attempt))",
             category: .network
         )
+        reconnect(to: channelId, after: plan.delay)
+    }
+
+    private func reconnect(to channelId: String, after delay: TimeInterval) {
+        cancelReconnect()
         reconnectTask = Task { [weak self, sleep] in
-            try? await sleep(plan.delay)
+            try? await sleep(delay)
             guard !Task.isCancelled else { return }
             try? await self?.openSession(channelId: channelId, isReconnect: true)
         }
     }
 
     private func connectionFailed(_ error: Error) {
-        if RealtimeConnectionPolicy.isActionRequired(error) {
+        if lifecycle.wantsConnection, let channelId, RealtimeConnectionPolicy.isActionRequired(error) {
+            // The server may be fixed, or the guess from its wording wrong, so keep trying slowly.
             setConnectionState(lifecycle.requireAction(error.localizedDescription))
+            reconnect(to: channelId, after: Self.actionRequiredRetrySeconds)
         } else {
             scheduleReconnect()
         }

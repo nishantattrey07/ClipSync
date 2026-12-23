@@ -80,6 +80,23 @@ final class RealtimeManagerTests: XCTestCase {
         XCTAssertEqual(openSessions, 1)
     }
 
+    func testAServerProblemIsShownButConnectingContinuesSlowly() async {
+        nextResult = .failure(NSError(
+            domain: "Realtime", code: 1, userInfo: [NSLocalizedDescriptionKey: "relation is missing"]
+        ))
+        let manager = makeManager()
+        var states: [RealtimeConnectionState] = []
+        manager.onConnectionStateChanged = { [unowned self] in
+            states.append($0)
+            if $0 == .actionRequired("relation is missing") { nextResult = .success(()) }
+        }
+        try? await manager.subscribe(channelId: "a")
+        await waitUntil { manager.connectionState == .live }
+        XCTAssertEqual(states, [.connecting, .actionRequired("relation is missing"), .live])
+        XCTAssertEqual(delays, [60])
+        XCTAssertEqual(reconnects, 1)
+    }
+
     func testStoppingWhileOpeningDiscardsTheLateSession() async {
         nextResult = nil
         let manager = makeManager()

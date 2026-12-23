@@ -102,7 +102,7 @@ public struct InstructionsView: View {
     }
 
     private func copySQL() {
-        AppDependencies.shared.syncEngine.copySensitiveTextToClipboard(setupSQL)
+        AppDependencies.shared.syncEngine.copyTextToClipboard(setupSQL)
     }
 }
 

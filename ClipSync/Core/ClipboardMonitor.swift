@@ -88,6 +88,12 @@ public final class ClipboardMonitor: ObservableObject {
 
     private static let emptyChangeChecks = 8
 
+    public func writeSecretToClipboard(_ text: String) {
+        writeToClipboard(.text(text, rtfData: nil))
+        pasteboard.setData(Data(), forType: ContentProcessor.concealedType)
+        lastChangeCount = pasteboard.changeCount
+    }
+
     public func writeToClipboard(_ content: ClipboardContent) {
         pasteboard.clearContents()
         switch content {

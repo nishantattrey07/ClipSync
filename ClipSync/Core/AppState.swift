@@ -180,6 +180,7 @@ public final class AppState: ObservableObject {
 
     public func createNewDeviceIdentityAfterFailure() throws {
         try DeviceIdentityStore.shared.createNewIdentityAfterFailure()
+        isDeviceRegistered = false
         checkConfiguration()
     }
 

@@ -66,6 +66,7 @@ public final class SupabaseManager {
     }
 
     /// Checks everything ClipSync needs without changing any saved or shared state.
+    @MainActor
     func validate(_ connection: SupabaseConnection) async -> ValidationResult {
         var result = ValidationResult()
         let client = connection.client

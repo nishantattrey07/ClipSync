@@ -242,6 +242,50 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         XCTAssertTrue(bookmark.isBookmarked)
     }
 
+    // MARK: Duplicates
+
+    private func capture(_ text: String) -> UUID? {
+        persist(makeItem(text), origin: .localCapture)
+    }
+
+    private func texts() throws -> [String] {
+        try context.fetch(FetchDescriptor<LocalClipboardItem>())
+            .map { String(decoding: $0.rawData ?? Data(), as: UTF8.self) }
+    }
+
+    func testTheSameTextWithSpaceAtItsEndStaysOneItem() throws {
+        let long = String(repeating: "A long line of text with 100% émoji 👋. ", count: 60) + "End"
+        let exactly100 = String(repeating: "b", count: 100)
+        for text in ["short", long, exactly100, "two\nlines"] {
+            let id = capture(text + " ")
+            XCTAssertNotNil(id)
+            XCTAssertEqual(capture(text), id)
+            XCTAssertEqual(capture(text + "\n\n"), id)
+            XCTAssertEqual(capture(text), id)
+        }
+        XCTAssertEqual(Set(try texts()), ["short", long, exactly100, "two\nlines"], "The last copy is kept")
+        XCTAssertEqual(try texts().count, 4)
+    }
+
+    func testDifferentTextsStaySeparate() throws {
+        let start = String(repeating: "same start ", count: 20)
+        for text in [start + "one", start + "two", "  indented", "indented", "a b", "ab", "Case", "case", " ", "\n"] {
+            _ = capture(text)
+        }
+        XCTAssertEqual(try texts().count, 10)
+    }
+
+    func testBookmarkedAndUploadedItemsKeepTheirExactContent() throws {
+        let bookmark = try insert("star ", bookmarked: true)
+        let synced = try insert("cloud ", state: .synced)
+        let pending = try insert("queued ", state: .pending)
+        XCTAssertEqual(capture("star"), bookmark.id)
+        XCTAssertEqual(capture("cloud"), synced.id)
+        XCTAssertEqual(capture("queued"), pending.id)
+        XCTAssertEqual(Set(try texts()), ["star ", "cloud ", "queued "])
+        XCTAssertTrue(bookmark.isBookmarked)
+    }
+
     // MARK: Export
 
     func testExportWritesEveryBookmarkByteForByte() async throws {

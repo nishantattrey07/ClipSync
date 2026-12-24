@@ -175,10 +175,35 @@ enum ClipboardHistoryStore {
         context: ModelContext
     ) throws -> LocalClipboardItem? {
         guard let hash = item.contentHash, !hash.isEmpty else { return nil }
-        let matches = try context.fetch(FetchDescriptor<LocalClipboardItem>(
+        var matches = try context.fetch(FetchDescriptor<LocalClipboardItem>(
             predicate: #Predicate { $0.contentHash == hash }
         ))
+        if matches.isEmpty { matches = try sameTextIgnoringItsEnd(as: item, context: context) }
         return matches.first(where: \.isBookmarked) ?? matches.first
+    }
+
+    /// Some apps copy text with a space at the end and then once more without it. Both look the
+    /// same in the list, so they count as one item.
+    @MainActor
+    private static func sameTextIgnoringItsEnd(
+        as item: LocalClipboardItem,
+        context: ModelContext
+    ) throws -> [LocalClipboardItem] {
+        guard let text = textWithoutTrailingSpace(item), !text.isEmpty else { return [] }
+        // A saved preview is cut at 100 characters; a shorter start finds it in every case.
+        let start = String(text.prefix(90)), kind = item.kind
+        return try context.fetch(FetchDescriptor<LocalClipboardItem>(
+            predicate: #Predicate { $0.kind == kind && $0.preview.starts(with: start) },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )).filter { textWithoutTrailingSpace($0) == text }
+    }
+
+    @MainActor
+    private static func textWithoutTrailingSpace(_ item: LocalClipboardItem) -> String? {
+        guard item.clipboardKind == .text, let data = item.rawData,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let last = text.lastIndex(where: { !$0.isWhitespace }) else { return "" }
+        return String(text[...last])
     }
 
     @MainActor
@@ -188,18 +213,34 @@ enum ClipboardHistoryStore {
         context: ModelContext
     ) throws -> UUID {
         match.timestamp = max(match.timestamp, item.timestamp)
-        match.preview = item.preview
         match.sourceDevice = item.sourceDevice
         match.isFromThisDevice = true
-        // The same hash means the same bytes, so the stored file is not rewritten.
-        if match.rawData == nil { match.rawData = item.rawData }
-        // Copying a bookmark again as plain text must not remove its saved formatting.
-        if item.rtfData != nil || !match.isBookmarked { match.rtfData = item.rtfData }
-        match.thumbnailData = item.thumbnailData ?? match.thumbnailData
-        match.mimeType = item.mimeType
+        let isSameContent = match.contentHash == item.contentHash || match.rawData == item.rawData
+        if isSameContent || mayReplaceContent(of: match) {
+            match.preview = item.preview
+            // Equal content is not written again.
+            if match.rawData == nil || !isSameContent {
+                match.rawData = item.rawData
+                match.contentHash = item.contentHash
+            }
+            // Copying a bookmark again as plain text must not remove its saved formatting.
+            if item.rtfData != nil || !match.isBookmarked { match.rtfData = item.rtfData }
+            match.thumbnailData = item.thumbnailData ?? match.thumbnailData
+            match.mimeType = item.mimeType
+        }
         try context.save()
         AppLogger.shared.debug("Dedup: updated existing local item with matching content", category: .database)
         return match.id
+    }
+
+    /// A bookmark keeps exactly what was saved. An item that is queued, uploaded or already
+    /// encrypted must stay equal to its cloud copy.
+    @MainActor
+    private static func mayReplaceContent(of item: LocalClipboardItem) -> Bool {
+        !item.isBookmarked
+            && item.outboundState == .local
+            && item.pendingCiphertext == nil
+            && item.pendingEncryptedImage == nil
     }
 
     @MainActor

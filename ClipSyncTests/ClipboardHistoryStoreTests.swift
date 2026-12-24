@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftData
 import XCTest
@@ -266,10 +267,111 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         XCTAssertEqual(try data("001.txt"), Data("héllo 👋\nline two".utf8))
         XCTAssertEqual(try data("001.rtf"), rtf)
         XCTAssertEqual(try data("002.png"), png)
-        let manifest = try JSONSerialization.jsonObject(with: data("bookmarks.json")) as? [[String: Any]]
-        XCTAssertEqual(manifest?.count, 2)
+        XCTAssertEqual(try BookmarkFile.decode(data(BookmarkFile.name)).bookmarks.count, 2)
 
         let second = try await BookmarkExporter.export(items, to: directory, now: now)
         XCTAssertNotEqual(second.folder, result.folder, "An export must never overwrite another")
+    }
+
+    // MARK: Import
+
+    private struct Snapshot: Hashable {
+        let kind: String, preview: String, raw: Data?, rtf: Data?, mimeType: String?
+        let milliseconds: Int, isFromThisDevice: Bool, state: String
+    }
+
+    private func bookmarkSnapshots(_ context: ModelContext) throws -> [Snapshot: Int] {
+        let items = try context.fetch(FetchDescriptor<LocalClipboardItem>(predicate: #Predicate { $0.isBookmarked }))
+        return Dictionary(items.map {
+            (Snapshot(
+                kind: $0.kind, preview: $0.preview, raw: $0.rawData, rtf: $0.rtfData, mimeType: $0.mimeType,
+                milliseconds: Int(($0.timestamp.timeIntervalSince1970 * 1_000).rounded(.down)),
+                isFromThisDevice: $0.isFromThisDevice, state: $0.syncState
+            ), 1)
+        }, uniquingKeysWith: +)
+    }
+
+    private func makePNG() throws -> Data {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 12, pixelsHigh: 8, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    func testExportedBookmarksComeBackCompleteOnAnEmptyMac() async throws {
+        try insert("héllo 👋\nline two", bookmarked: true, rtf: Data("{\\rtf1 bold}".utf8))
+        try insert("same text", bookmarked: true)
+        try insert("same text", bookmarked: true, rtf: Data("{\\rtf1 other}".utf8))
+        let synced = try insert("in the cloud", state: .synced, bookmarked: true)
+        context.insert(LocalClipboardItem(
+            kind: .image, preview: "Copied Image", sourceDevice: "phone", timestamp: now.addingTimeInterval(0.25),
+            isFromThisDevice: false, isBookmarked: true, rawData: try makePNG(), mimeType: "image/png"
+        ))
+        try context.save()
+        let exported = try await BookmarkExporter.export(
+            BookmarkExporter.bookmarks(in: context), to: directory, now: now
+        )
+        // The one file is enough.
+        let file = directory.appendingPathComponent("moved.json")
+        try FileManager.default.copyItem(at: exported.folder.appendingPathComponent(BookmarkFile.name), to: file)
+
+        let other = try PersistenceStoreManager.makeInMemoryFallback()
+        let loaded = try await BookmarkImporter.load(from: file)
+        XCTAssertEqual(loaded.unreadable, 0)
+        let first = try BookmarkImporter.add(loaded.items, to: other.mainContext, deletedItems: log)
+        XCTAssertEqual(first, .init(added: 5, alreadyPresent: 0))
+        XCTAssertEqual(try bookmarkSnapshots(other.mainContext), try bookmarkSnapshots(context))
+
+        let items = try other.mainContext.fetch(FetchDescriptor<LocalClipboardItem>())
+        XCTAssertNotNil(items.first { $0.kind == "image" }?.thumbnailData)
+        let originalIds = Set(loaded.items.map(\.entry.id))
+        XCTAssertEqual(originalIds.intersection(items.map(\.id)), [synced.id], "Only a synced item keeps its ID")
+
+        let again = try await BookmarkImporter.load(from: exported.folder)
+        let second = try BookmarkImporter.add(again.items, to: other.mainContext, deletedItems: log)
+        XCTAssertEqual(second, .init(added: 0, alreadyPresent: 5), "Importing twice adds nothing")
+    }
+
+    func testImportRestoresAStarWithoutReplacingContent() throws {
+        let rtf = Data("{\\rtf1 mine}".utf8)
+        let kept = try insert("mine", state: .synced, rtf: rtf)
+        let entry = BookmarkFile.Entry(
+            id: kept.id, kind: "text", timestamp: now, preview: "changed", rawDataBase64: Data("changed".utf8)
+        )
+        let file = directory.appendingPathComponent("file.json")
+        try BookmarkFile(bookmarks: [entry]).encoded().write(to: file)
+        let result = try BookmarkImporter.add(
+            BookmarkImporter.read(from: file).items, to: context, deletedItems: log
+        )
+        XCTAssertEqual(result, .init(added: 0, alreadyPresent: 1))
+        XCTAssertTrue(kept.isBookmarked)
+        XCTAssertEqual(kept.rawData, Data("mine".utf8))
+        XCTAssertEqual(kept.rtfData, rtf)
+    }
+
+    func testImportReadsTheFirstBackupsAndRejectsOtherFiles() throws {
+        let file = directory.appendingPathComponent("file.json")
+        func read(_ json: String) throws -> (items: [BookmarkImporter.Item], unreadable: Int) {
+            try Data(json.utf8).write(to: file)
+            return try BookmarkImporter.read(from: file)
+        }
+        let id = UUID().uuidString
+        let old = try read("""
+        [{"id":"\(id)","kind":"text","timestamp":"2026-07-08T17:09:09.021200+00:00","sourceDevice":"Mac",
+          "isFromThisDevice":true,"mimeType":null,"contentHash":"x","preview":"hi","text":"hi",
+          "rawDataBase64":"aGk=","rtfDataBase64":null},
+         {"id":"\(UUID().uuidString)","kind":"image","timestamp":"2026-07-08T17:09:09+00:00",
+          "mimeType":"image/png","rawDataBase64":"aGk="}]
+        """)
+        XCTAssertEqual(old.items.map(\.rawData), [Data("hi".utf8)])
+        XCTAssertEqual(old.unreadable, 1, "A damaged image is skipped, not saved")
+        XCTAssertEqual(old.items[0].entry.timestamp.timeIntervalSince1970, 1_783_530_549.0212, accuracy: 0.001)
+
+        XCTAssertThrowsError(try read("{}"))
+        XCTAssertThrowsError(try read("not json"))
+        XCTAssertThrowsError(try read(#"{"format":"clipsync-bookmarks","version":99,"bookmarks":[]}"#)) {
+            guard case BookmarkFileError.newerVersion = $0 else { return XCTFail("\($0)") }
+        }
     }
 }

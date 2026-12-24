@@ -1,13 +1,16 @@
 import Foundation
 import SwiftData
 
-/// Writes every bookmark to ordinary files that can be opened without ClipSync.
+/// Writes every bookmark to one file that can be imported again, and to ordinary files beside it
+/// that can be opened without ClipSync.
 enum BookmarkExporter {
     struct Item: Sendable {
         let id: UUID
         let kind: String
         let timestamp: Date
         let sourceDevice: String
+        let isFromThisDevice: Bool
+        let isSynced: Bool
         let mimeType: String?
         let preview: String
         let rawData: Data?
@@ -21,16 +24,6 @@ enum BookmarkExporter {
         let missingContentCount: Int
     }
 
-    nonisolated private struct ManifestEntry: Encodable {
-        let id: UUID
-        let kind: String
-        let copiedAt: Date
-        let sourceDevice: String
-        let mimeType: String?
-        let preview: String
-        let files: [String]
-    }
-
     @MainActor
     static func bookmarks(in context: ModelContext) throws -> [Item] {
         try context.fetch(FetchDescriptor<LocalClipboardItem>(
@@ -42,6 +35,8 @@ enum BookmarkExporter {
                 kind: $0.kind,
                 timestamp: $0.timestamp,
                 sourceDevice: $0.sourceDevice,
+                isFromThisDevice: $0.isFromThisDevice,
+                isSynced: $0.outboundState == .synced,
                 mimeType: $0.mimeType,
                 preview: $0.preview,
                 rawData: $0.rawData,
@@ -60,7 +55,7 @@ enum BookmarkExporter {
         let fileManager = FileManager.default
         let folder = try makeFolder(in: parent, now: now)
         do {
-            var manifest: [ManifestEntry] = []
+            var entries: [BookmarkFile.Entry] = []
             for (index, item) in items.enumerated() {
                 let name = String(format: "%03d", index + 1)
                 var files: [String] = []
@@ -75,20 +70,22 @@ enum BookmarkExporter {
                     try rtf.write(to: folder.appendingPathComponent(file), options: .withoutOverwriting)
                     files.append(file)
                 }
-                manifest.append(ManifestEntry(
+                entries.append(BookmarkFile.Entry(
                     id: item.id,
                     kind: item.kind,
-                    copiedAt: item.timestamp,
+                    timestamp: item.timestamp,
                     sourceDevice: item.sourceDevice,
+                    isFromThisDevice: item.isFromThisDevice,
+                    isSynced: item.isSynced,
                     mimeType: item.mimeType,
                     preview: item.preview,
+                    rawDataBase64: item.rawData,
+                    rtfDataBase64: item.rtfData,
                     files: files
                 ))
             }
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            try encoder.encode(manifest).write(to: folder.appendingPathComponent("bookmarks.json"))
+            try BookmarkFile(bookmarks: entries).encoded()
+                .write(to: folder.appendingPathComponent(BookmarkFile.name))
             return Result(
                 folder: folder,
                 count: items.count,

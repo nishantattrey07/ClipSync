@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum RestoreScope: String, CaseIterable, Identifiable {
     case last50
@@ -454,8 +455,8 @@ public struct DataSettingsView: View {
     @State private var isRestoring = false
     @State private var restoreResult: String?
     @State private var showClearConfirmation = false
-    @State private var isExporting = false
-    @State private var exportResult: String?
+    @State private var isTransferringBookmarks = false
+    @State private var bookmarkResult: String?
 
     public init(syncEngine: SyncEngine) {
         self.syncEngine = syncEngine
@@ -482,18 +483,20 @@ public struct DataSettingsView: View {
 
             SettingsSection(
                 "Bookmarks",
-                detail: "Save a copy of every bookmark as ordinary files. Exported files are not encrypted."
+                detail: "Export saves a folder. To get your bookmarks back, import the \(BookmarkFile.name) file in it. Importing never deletes or replaces anything. Exported files are not encrypted."
             ) {
-                Button(action: exportBookmarks) {
-                    if isExporting {
-                        ProgressView().controlSize(.small)
-                    } else {
+                HStack {
+                    Button(action: exportBookmarks) {
                         Label("Export Bookmarks…", systemImage: "square.and.arrow.up")
                     }
+                    Button(action: importBookmarks) {
+                        Label("Import Bookmarks…", systemImage: "square.and.arrow.down")
+                    }
+                    if isTransferringBookmarks { ProgressView().controlSize(.small) }
                 }
-                .disabled(isExporting)
-                if let exportResult {
-                    Text(exportResult)
+                .disabled(isTransferringBookmarks)
+                if let bookmarkResult {
+                    Text(bookmarkResult)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -577,24 +580,52 @@ public struct DataSettingsView: View {
         panel.message = "Choose where to save your bookmarks."
         guard panel.runModal() == .OK, let destination = panel.url else { return }
 
-        isExporting = true
-        exportResult = nil
+        isTransferringBookmarks = true
+        bookmarkResult = nil
         Task {
             do {
                 let result = try await BookmarkExporter.export(
                     BookmarkExporter.bookmarks(in: context),
                     to: destination
                 )
-                exportResult = "Exported \(result.count) bookmark\(result.count == 1 ? "" : "s") to \(result.folder.lastPathComponent)."
+                bookmarkResult = "Exported \(result.count) bookmark\(result.count == 1 ? "" : "s") to \(result.folder.lastPathComponent)."
                 if result.missingContentCount > 0 {
-                    exportResult? += " \(result.missingContentCount) had no saved content, so only their details were exported."
+                    bookmarkResult? += " \(result.missingContentCount) had no saved content, so only their details were exported."
                 }
                 NSWorkspace.shared.activateFileViewerSelecting([result.folder])
             } catch {
                 AppLogger.shared.error("Bookmark export failed", category: .database, error: error)
-                exportResult = "Export failed: \(error.localizedDescription)"
+                bookmarkResult = "Export failed: \(error.localizedDescription)"
             }
-            isExporting = false
+            isTransferringBookmarks = false
+        }
+    }
+
+    private func importBookmarks() {
+        guard let context = syncEngine.modelContext else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "Import"
+        panel.message = "Choose a \(BookmarkFile.name) file or an exported bookmarks folder."
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+
+        isTransferringBookmarks = true
+        bookmarkResult = nil
+        Task {
+            do {
+                let loaded = try await BookmarkImporter.load(from: source)
+                let result = try BookmarkImporter.add(loaded.items, to: context)
+                bookmarkResult = "Added \(result.added) bookmark\(result.added == 1 ? "" : "s"). \(result.alreadyPresent) already on this Mac."
+                if loaded.unreadable > 0 {
+                    bookmarkResult? += " \(loaded.unreadable) could not be read and were skipped."
+                }
+            } catch {
+                AppLogger.shared.error("Bookmark import failed", category: .database, error: error)
+                bookmarkResult = "Import failed: \(error.localizedDescription)"
+            }
+            isTransferringBookmarks = false
         }
     }
 
